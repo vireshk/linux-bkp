@@ -199,6 +199,19 @@ config VIRTIO_MSG_AMP_PCI
 
 	 If unsure, say N.
 
+config VIRTIO_MSG_AMP_SAPPHIRE
+	tristate "Virtio-msg support for the sapphire host with VEK280 pci device"
+	depends on PCI && PCI_MSI && 64BIT
+	select VIRTIO_MSG_AMP
+	help
+	 This enables virtio-msg on a Sapphire host with an AMD VEK280 PCI card.
+	 The card firmware runs the device side of the transport, and the queues
+	 live in a host DMA buffer whose address is published to the card.
+	 Virtio devices offered by the card are then probed as normal virtio
+	 devices.
+
+	 If unsure, say N.
+
 config VIRTIO_MSG_IO
 	tristate "Userspace message I/O interface for virtio message transport"
 	depends on VIRTIO_MSG
