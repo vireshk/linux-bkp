@@ -178,6 +178,15 @@ config VIRTIO_MSG
 	  This enables support for Virtio message transport. This option is
 	  selected by any driver which implements the virtio message bus.
 
+config VIRTIO_MSG_IO
+	tristate "Userspace message I/O interface for virtio message transport"
+	depends on VIRTIO_MSG
+	help
+	  This enables a misc device, /dev/virtio-msg-N, for each virtio
+	  message bus that uses it. Userspace reads the messages the bus
+	  receives from it and writes back responses and events, which lets
+	  the device side of a bus be implemented in userspace.
+
 config VIRTIO_DMA_SHARED_BUFFER
 	tristate
 	depends on DMA_SHARED_BUFFER
