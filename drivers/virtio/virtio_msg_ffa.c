@@ -24,6 +24,7 @@
 #include <linux/mutex.h>
 #include <linux/of_reserved_mem.h>
 #include <linux/pm.h>
+#include <linux/poll.h>
 #include <linux/sizes.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
@@ -168,6 +169,11 @@ struct virtio_msg_ffa_device {
 	struct work_struct bus_work;
 	bool removing;
 
+	/* Passive (device side) mode */
+	struct virtio_msg_io vmio;
+	struct completion completion;
+	bool passive;
+
 	/* Shared memory areas */
 	dma_addr_t rmem_dma_handle;
 	struct ida area_id_map;
@@ -180,6 +186,8 @@ struct virtio_msg_ffa_device {
 #define to_vmdevdata(_vmdev) \
 	container_of(_vmdev, struct virtio_msg_device_data, vmdev)
 #define to_vmfdev(_vmdev) ((struct virtio_msg_ffa_device *)(_vmdev)->bus_data)
+#define vmio_to_vmfdev(_vmio) \
+	container_of(_vmio, struct virtio_msg_ffa_device, vmio)
 
 static_assert(sizeof(struct ffa_send_direct_data2) >= VIRTIO_MSG_FFA_BUS_MSG_SIZE);
 static_assert(VIRTIO_MSG_FFA_BUS_MSG_SIZE >= VIRTIO_MSG_MIN_MAX_SIZE);
@@ -427,6 +435,29 @@ drop:
 		vmsg->type, vmsg->msg_id, token);
 }
 
+static void handle_event_passive(struct virtio_msg_ffa_device *vmfdev,
+				 struct virtio_msg *vmsg)
+{
+	struct virtio_msg_io *vmio = &vmfdev->vmio;
+
+	/*
+	 * Set `vmio.vmsg` to `vmsg` and wake up the `read()` thread, the
+	 * `write()` thread finishes the completion.
+	 */
+	WRITE_ONCE(vmio->vmsg, vmsg);
+	wake_up_poll(&vmio->wait, EPOLLIN);
+
+	/*
+	 * Wait here for the `write()` thread to finish and not return
+	 * before the operation is finished to avoid any potential
+	 * races.
+	 *
+	 * Can't make a sleep-able call here.
+	 */
+	while (!try_wait_for_completion(&vmfdev->completion))
+		cpu_relax();
+}
+
 /*
  * Handle a message received from the device: responses, events and bus
  * requests. Called for indirect messages and for events retrieved with
@@ -441,6 +472,11 @@ static void vmsg_ffa_notifier_cb(int notify_id, void *cb_data, void *msg)
 	struct virtio_msg *vmsg = msg;
 	unsigned long flags;
 	bool event;
+
+	if (vmfdev->passive) {
+		handle_event_passive(vmfdev, vmsg);
+		return;
+	}
 
 	if (unlikely(!vmsg_ffa_valid_size(vmsg))) {
 		dev_dbg(&ffa_dev->dev, "Dropping message with invalid size\n");
@@ -1700,6 +1736,20 @@ static void vmsg_ffa_bus_work(struct work_struct *work)
 	}
 }
 
+static int virtio_msg_ffa_io_handle(struct virtio_msg_io *vmio,
+				    struct virtio_msg *vmsg)
+{
+	struct virtio_msg_ffa_device *vmfdev = vmio_to_vmfdev(vmio);
+
+	vmfdev->send(vmfdev, vmsg, NULL, NULL);
+	complete(&vmfdev->completion);
+	return 0;
+}
+
+static struct virtio_msg_io_ops vmf_io_ops = {
+	.handle = virtio_msg_ffa_io_handle,
+};
+
 static int virtio_msg_ffa_rmem_init(struct virtio_msg_ffa_device *vmfdev)
 {
 	struct ffa_device *ffa_dev = vmfdev->ffa_dev;
@@ -1779,6 +1829,7 @@ static int virtio_msg_ffa_probe(struct ffa_device *ffa_dev)
 	vmfdev->ffa_dev = ffa_dev;
 	vmfdev->msg_size = VIRTIO_MSG_FFA_BUS_MSG_SIZE;
 	vmfdev->rmem = ERR_PTR(-ENOMEM);
+	init_completion(&vmfdev->completion);
 	ffa_dev_set_drvdata(ffa_dev, vmfdev);
 	init_completion(&vmfdev->idata.completion);
 	INIT_LIST_HEAD(&vmfdev->area_list);
@@ -1795,9 +1846,25 @@ static int virtio_msg_ffa_probe(struct ffa_device *ffa_dev)
 	mutex_init(&vmfdev->bus_lock);
 	mutex_init(&vmfdev->devs_lock);
 
+	/* Activate passive mode on host domain */
+	vmfdev->passive = ffa_dev->vm_id != 1;
+
 	ret = vmsg_ffa_notify_setup(vmfdev);
 	if (ret && ffa_partition_supports_indirect_msg(ffa_dev))
 		goto ida_destroy;
+
+	if (vmfdev->passive) {
+		vmfdev->vmio.ops = &vmf_io_ops;
+		vmfdev->vmio.parent = &ffa_dev->dev;
+
+		ret = virtio_msg_io_register(&vmfdev->vmio);
+		if (ret) {
+			dev_err(&ffa_dev->dev, "Could not register virtio-msg I/O device\n");
+			goto notify_cleanup;
+		}
+
+		return 0;
+	}
 
 	ret = vmsg_ffa_negotiate(vmfdev);
 	if (ret)
@@ -1858,15 +1925,19 @@ static void virtio_msg_ffa_remove(struct ffa_device *ffa_dev)
 {
 	struct virtio_msg_ffa_device *vmfdev = ffa_dev->dev.driver_data;
 
-	WRITE_ONCE(vmfdev->removing, true);
-	remove_vmdevs(vmfdev);
+	if (vmfdev->passive) {
+		virtio_msg_io_unregister(&vmfdev->vmio);
+	} else {
+		WRITE_ONCE(vmfdev->removing, true);
+		remove_vmdevs(vmfdev);
 
-	/* Events are still needed for AREA_RELEASE while unsharing */
-	virtio_msg_ffa_rmem_release(vmfdev);
-	vmsg_ffa_stop_events(vmfdev);
+		/* Events are still needed for AREA_RELEASE while unsharing */
+		virtio_msg_ffa_rmem_release(vmfdev);
+		vmsg_ffa_stop_events(vmfdev);
 
-	/* Clean shutdown of the device endpoint */
-	vmsg_ffa_bus_reset(vmfdev);
+		/* Clean shutdown of the device endpoint */
+		vmsg_ffa_bus_reset(vmfdev);
+	}
 
 	vmsg_ffa_notify_cleanup(vmfdev);
 	/* No new bus messages are received once the notifier is relinquished */
