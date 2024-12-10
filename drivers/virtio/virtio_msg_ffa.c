@@ -1,0 +1,1232 @@
+// SPDX-License-Identifier: GPL-2.0+
+/*
+ * FF-A bus implementation for Virtio message transport.
+ *
+ * Copyright (C) 2027 Linaro.
+ * Viresh Kumar <viresh.kumar@linaro.org>
+ *
+ * This implements the driver side of the Virtio Message Bus over FF-A (Arm
+ * Firmware Framework).
+ */
+
+#define pr_fmt(fmt) "virtio-msg-ffa: " fmt
+
+#include <linux/arm_ffa.h>
+#include <linux/bitmap.h>
+#include <linux/cleanup.h>
+#include <linux/completion.h>
+#include <linux/delay.h>
+#include <linux/err.h>
+#include <linux/kfifo.h>
+#include <linux/module.h>
+#include <linux/mutex.h>
+#include <linux/of_reserved_mem.h>
+#include <linux/pm.h>
+#include <linux/slab.h>
+#include <linux/spinlock.h>
+#include <linux/string.h>
+#include <linux/types.h>
+#include <linux/virtio.h>
+#include <linux/workqueue.h>
+#include <linux/xarray.h>
+#include <uapi/linux/virtio_msg_ffa.h>
+
+#include "virtio_msg_internal.h"
+
+/* Minimum FF-A version required from both endpoints */
+#define VMSG_FFA_MIN_FFA_VERSION	FFA_VERSION_1_2
+
+/* Device numbers are 16-bit */
+#define VMSG_FFA_DEV_NUMS		(U16_MAX + 1)
+
+/* Device numbers covered by one GET_DEVICES response, limited by its size */
+#define VMSG_FFA_GET_DEVICES_WINDOW					\
+	((VIRTIO_MSG_FFA_BUS_MSG_SIZE - sizeof(struct virtio_msg) -	\
+	  sizeof(struct bus_get_devices_resp)) * BITS_PER_BYTE)
+
+/* Queue depth of the received bus events */
+#define VMSG_FFA_BUS_EVENTS		16
+
+/* Retries for a busy peer and the delay between them */
+#define VMSG_FFA_RETRIES		100
+#define VMSG_FFA_BUSY_DELAY_US		10
+
+/* Correlation state for a request expecting a response */
+struct virtio_msg_indirect_data {
+	struct completion completion;
+	struct virtio_msg *response;
+	u16 token;
+	int status;
+};
+
+struct virtio_msg_device_data {
+	struct virtio_msg_device vmdev;
+	struct virtio_msg_indirect_data idata;
+	bool published;
+};
+
+struct vmsg_ffa_msg_buf {
+	u8 data[VIRTIO_MSG_FFA_BUS_MSG_SIZE];
+};
+
+struct virtio_msg_ffa_device;
+
+typedef int (*vmsg_ffa_send_t)(struct virtio_msg_ffa_device *vmfdev,
+			       struct virtio_msg *request,
+			       struct virtio_msg *response,
+			       struct virtio_msg_indirect_data *idata);
+
+/* Virtio-msg FF-A bus instance, for one partition */
+struct virtio_msg_ffa_device {
+	struct ffa_device *ffa_dev;
+	struct reserved_mem *rmem;
+
+	/* Transfer method for requests and for driver-originated events */
+	vmsg_ffa_send_t send;
+	vmsg_ffa_send_t send_event;
+
+	/* Bus requests, serialized by bus_lock */
+	struct mutex bus_lock;
+	struct virtio_msg_indirect_data idata;
+
+	/*
+	 * Devices, indexed by device number. Lookups are done under xfer_lock,
+	 * which also protects the correlation state.
+	 */
+	spinlock_t xfer_lock;
+	struct xarray vmdevs;
+	atomic_t token;
+
+	/* Serializes device addition and removal */
+	struct mutex devs_lock;
+
+	u32 features;
+	u32 transport_features;
+	u16 max_areas;
+	u16 msg_size;
+
+	bool fwk_notif;
+	bool events_enabled;
+
+	/* Bus events and requests received from the device */
+	spinlock_t bus_events_lock;
+	DECLARE_KFIFO(bus_events, struct vmsg_ffa_msg_buf, VMSG_FFA_BUS_EVENTS);
+	struct work_struct bus_work;
+	bool removing;
+};
+
+#define to_vmdevdata(_vmdev) \
+	container_of(_vmdev, struct virtio_msg_device_data, vmdev)
+#define to_vmfdev(_vmdev) ((struct virtio_msg_ffa_device *)(_vmdev)->bus_data)
+
+static_assert(sizeof(struct ffa_send_direct_data2) >= VIRTIO_MSG_FFA_BUS_MSG_SIZE);
+static_assert(VIRTIO_MSG_FFA_BUS_MSG_SIZE >= VIRTIO_MSG_MIN_MAX_SIZE);
+
+/* Every bus message must fit in the fixed FF-A bus message size */
+#define VMSG_FFA_ASSERT_PAYLOAD_SIZE(size)				\
+	static_assert(sizeof(struct virtio_msg) + (size) <=		\
+		      VIRTIO_MSG_FFA_BUS_MSG_SIZE)
+
+static bool vmsg_ffa_valid_size(struct virtio_msg *vmsg)
+{
+	u16 size = le16_to_cpu(vmsg->msg_size);
+
+	return size >= sizeof(*vmsg) && size <= VIRTIO_MSG_FFA_BUS_MSG_SIZE;
+}
+
+/* Tokens are unique per partition and never 0, which is used for events */
+static u16 vmsg_ffa_next_token(struct virtio_msg_ffa_device *vmfdev)
+{
+	u16 token;
+
+	do {
+		token = (u16)atomic_inc_return(&vmfdev->token);
+	} while (unlikely(!token));
+
+	return token;
+}
+
+/* Direct messaging is synchronous, the call boundary provides correlation */
+static int vmsg_ffa_send_direct(struct virtio_msg_ffa_device *vmfdev,
+				struct virtio_msg *request,
+				struct virtio_msg *response,
+				struct virtio_msg_indirect_data *idata_unused)
+{
+	struct ffa_device *ffa_dev = vmfdev->ffa_dev;
+	struct ffa_send_direct_data2 data;
+	struct virtio_msg *vmsg = (struct virtio_msg *)&data;
+	u16 size = le16_to_cpu(request->msg_size);
+	int ret, retries = VMSG_FFA_RETRIES;
+
+	if (unlikely(!vmsg_ffa_valid_size(request)))
+		return -EINVAL;
+
+	while (true) {
+		memset(&data, 0, sizeof(data));
+		memcpy(&data, request, size);
+
+		ret = ffa_dev->ops->msg_ops->sync_send_receive2(ffa_dev, &data);
+
+		/*
+		 * An all-zero direct response indicates that the receiver is
+		 * temporarily busy, it is retried like FFA_BUSY.
+		 */
+		if (!ret && memchr_inv(&data, 0, sizeof(data)))
+			break;
+
+		if (ret && ret != -EBUSY) {
+			dev_dbg(&ffa_dev->dev,
+				"Unable to send direct FF-A message: %d\n", ret);
+			return ret;
+		}
+
+		if (!--retries) {
+			dev_err(&ffa_dev->dev, "Direct FF-A message: peer busy\n");
+			return -EBUSY;
+		}
+
+		udelay(VMSG_FFA_BUSY_DELAY_US);
+	}
+
+	if (unlikely(!vmsg_ffa_valid_size(vmsg)))
+		return -EIO;
+
+	if (unlikely((vmsg->type & VIRTIO_MSG_TYPE_BUS) &&
+		     vmsg->msg_id == VIRTIO_MSG_FFA_BUS_ERROR))
+		return -EIO;
+
+	if (response)
+		memcpy(response, &data, le16_to_cpu(vmsg->msg_size));
+
+	return 0;
+}
+
+/*
+ * Indirect messages are asynchronous, the response is correlated with the
+ * request using (dev_num, token).
+ */
+static int vmsg_ffa_send_indirect(struct virtio_msg_ffa_device *vmfdev,
+				  struct virtio_msg *request,
+				  struct virtio_msg *response,
+				  struct virtio_msg_indirect_data *idata)
+{
+	struct ffa_device *ffa_dev = vmfdev->ffa_dev;
+	struct device *dev = &ffa_dev->dev;
+	int ret, retries = VMSG_FFA_RETRIES;
+	bool wait = response && idata;
+	unsigned long flags;
+	u16 token;
+
+	if (unlikely(!vmsg_ffa_valid_size(request)))
+		return -EINVAL;
+
+	if (wait) {
+		token = vmsg_ffa_next_token(vmfdev);
+
+		spin_lock_irqsave(&vmfdev->xfer_lock, flags);
+		reinit_completion(&idata->completion);
+		idata->response = response;
+		idata->token = token;
+		idata->status = 0;
+		spin_unlock_irqrestore(&vmfdev->xfer_lock, flags);
+
+		/* The token is owned by the bus */
+		request->token = cpu_to_le16(token);
+	}
+
+	while (true) {
+		ret = ffa_dev->ops->msg_ops->indirect_send(ffa_dev, request,
+							   le16_to_cpu(request->msg_size));
+		if (ret != -EBUSY || !--retries)
+			break;
+
+		udelay(VMSG_FFA_BUSY_DELAY_US);
+	}
+
+	if (unlikely(ret))
+		dev_err(dev, "Failed sending indirect FF-A message: %d\n", ret);
+
+	if (!wait)
+		return ret;
+
+	/*
+	 * Always wait for the operation to finish, otherwise we may start
+	 * another operation while the previous one is still ongoing.
+	 */
+	if (!ret && !wait_for_completion_timeout(&idata->completion,
+						 VIRTIO_MSG_ASYNC_TIMEOUT))
+		ret = -ETIMEDOUT;
+
+	/* vmsg_ffa_complete() clears the token after handling the response */
+	spin_lock_irqsave(&vmfdev->xfer_lock, flags);
+	if (idata->token != token) {
+		ret = idata->status;
+	} else {
+		idata->response = NULL;
+		idata->token = 0;
+	}
+	spin_unlock_irqrestore(&vmfdev->xfer_lock, flags);
+
+	if (ret == -ETIMEDOUT)
+		dev_err(dev, "Timed out waiting for a response\n");
+
+	return ret;
+}
+
+/* The device stays valid until xfer_lock is released */
+static struct virtio_msg_device_data *
+find_vmdevdata(struct virtio_msg_ffa_device *vmfdev, u16 dev_num)
+{
+	lockdep_assert_held(&vmfdev->xfer_lock);
+	return xa_load(&vmfdev->vmdevs, dev_num);
+}
+
+/* Complete the in-flight request matching a received response */
+static void vmsg_ffa_complete(struct virtio_msg_ffa_device *vmfdev,
+			      struct virtio_msg *vmsg)
+{
+	struct virtio_msg_indirect_data *idata = NULL;
+	struct virtio_msg_device_data *data;
+	u16 token = le16_to_cpu(vmsg->token);
+	u16 dev_num = le16_to_cpu(vmsg->dev_num);
+	bool bus = vmsg->type & VIRTIO_MSG_TYPE_BUS;
+	bool error = bus && vmsg->msg_id == VIRTIO_MSG_FFA_BUS_ERROR;
+	unsigned long flags;
+	bool done = false;
+
+	/*
+	 * An FFA_BUS_MSG_ERROR can fail either a bus or a transport request, it
+	 * is correlated with the header of the failed request it carries.
+	 */
+	if (error) {
+		struct bus_error *payload = virtio_msg_payload(vmsg);
+
+		if (unlikely(le16_to_cpu(vmsg->msg_size) <
+			     sizeof(*vmsg) + sizeof(*payload)))
+			goto drop;
+
+		bus = payload->failed_type & VIRTIO_MSG_TYPE_BUS;
+		token = le16_to_cpu(payload->failed_token);
+		dev_num = le16_to_cpu(payload->failed_dev_num);
+
+		dev_dbg(&vmfdev->ffa_dev->dev,
+			"Request failed: type/id=%02x/%02x token=%u error=%u\n",
+			payload->failed_type, payload->failed_msg_id, token,
+			le16_to_cpu(payload->error_code));
+	}
+
+	if (unlikely(!token))
+		goto drop;
+
+	spin_lock_irqsave(&vmfdev->xfer_lock, flags);
+
+	if (bus) {
+		if (vmfdev->idata.token == token)
+			idata = &vmfdev->idata;
+	} else {
+		data = find_vmdevdata(vmfdev, dev_num);
+		if (data && data->idata.token == token)
+			idata = &data->idata;
+	}
+
+	if (idata && idata->response) {
+		if (error)
+			idata->status = -EIO;
+		else
+			memcpy(idata->response, vmsg, le16_to_cpu(vmsg->msg_size));
+
+		idata->response = NULL;
+		idata->token = 0;
+		complete(&idata->completion);
+		done = true;
+	}
+
+	spin_unlock_irqrestore(&vmfdev->xfer_lock, flags);
+
+	if (done)
+		return;
+
+drop:
+	dev_dbg(&vmfdev->ffa_dev->dev,
+		"Dropping uncorrelated response: type/id=%02x/%02x token=%u\n",
+		vmsg->type, vmsg->msg_id, token);
+}
+
+/*
+ * Handle an indirect message received from the device: responses, events and
+ * bus requests. This can be called from atomic context.
+ */
+static void vmsg_ffa_notifier_cb(int notify_id, void *cb_data, void *msg)
+{
+	struct virtio_msg_ffa_device *vmfdev = cb_data;
+	struct ffa_device *ffa_dev = vmfdev->ffa_dev;
+	struct virtio_msg_device_data *data;
+	struct vmsg_ffa_msg_buf buf = {};
+	struct virtio_msg *vmsg = msg;
+	unsigned long flags;
+	bool event;
+
+	if (unlikely(!vmsg_ffa_valid_size(vmsg))) {
+		dev_dbg(&ffa_dev->dev, "Dropping message with invalid size\n");
+		return;
+	}
+
+	if (vmsg->type & VIRTIO_MSG_TYPE_RESPONSE) {
+		vmsg_ffa_complete(vmfdev, vmsg);
+		return;
+	}
+
+	event = vmsg->msg_id & VIRTIO_MSG_ID_EVENT;
+	if (event && !READ_ONCE(vmfdev->events_enabled)) {
+		dev_dbg(&ffa_dev->dev, "Dropping event before configuration: type/id=%02x/%02x\n",
+			vmsg->type, vmsg->msg_id);
+		return;
+	}
+
+	/* Bus events and PING requests are handled from a work */
+	if (vmsg->type & VIRTIO_MSG_TYPE_BUS) {
+		if (!event && vmsg->msg_id != VIRTIO_MSG_BUS_PING)
+			goto unsupported;
+
+		memcpy(buf.data, vmsg, le16_to_cpu(vmsg->msg_size));
+		if (unlikely(!kfifo_in_spinlocked(&vmfdev->bus_events, &buf, 1,
+						  &vmfdev->bus_events_lock))) {
+			dev_warn_ratelimited(&ffa_dev->dev, "Bus event queue full\n");
+			return;
+		}
+
+		schedule_work(&vmfdev->bus_work);
+		return;
+	}
+
+	/* The device only originates transport events */
+	if (!event)
+		goto unsupported;
+
+	spin_lock_irqsave(&vmfdev->xfer_lock, flags);
+	data = find_vmdevdata(vmfdev, le16_to_cpu(vmsg->dev_num));
+	if (data)
+		virtio_msg_event(&data->vmdev, vmsg);
+	spin_unlock_irqrestore(&vmfdev->xfer_lock, flags);
+	return;
+
+unsupported:
+	dev_dbg(&ffa_dev->dev, "Unsupported message received: type/id=%02x/%02x\n",
+		vmsg->type, vmsg->msg_id);
+}
+
+static int vmsg_ffa_notify_setup(struct virtio_msg_ffa_device *vmfdev)
+{
+	struct ffa_device *ffa_dev = vmfdev->ffa_dev;
+	int ret;
+
+	ret = ffa_dev->ops->notifier_ops->fwk_notify_request(ffa_dev,
+			&vmsg_ffa_notifier_cb, vmfdev, 0);
+	if (ret)
+		dev_err(&ffa_dev->dev, "Unable to request notifier: %d\n", ret);
+	else
+		vmfdev->fwk_notif = true;
+
+	return ret;
+}
+
+static void vmsg_ffa_notify_cleanup(struct virtio_msg_ffa_device *vmfdev)
+{
+	struct ffa_device *ffa_dev = vmfdev->ffa_dev;
+	int ret;
+
+	if (!vmfdev->fwk_notif)
+		return;
+
+	ret = ffa_dev->ops->notifier_ops->fwk_notify_relinquish(ffa_dev, 0);
+	if (ret)
+		dev_err(&ffa_dev->dev, "Unable to relinquish notifier: %d\n", ret);
+
+	vmfdev->fwk_notif = false;
+}
+
+/* Send a bus request and validate the response */
+static int vmsg_ffa_bus_xfer(struct virtio_msg_ffa_device *vmfdev,
+			     struct virtio_msg *request,
+			     struct virtio_msg *response, size_t payload_size)
+{
+	int ret;
+
+	scoped_guard(mutex, &vmfdev->bus_lock)
+		ret = vmfdev->send(vmfdev, request, response, &vmfdev->idata);
+
+	if (ret)
+		return ret;
+
+	if ((response->type & (VIRTIO_MSG_TYPE_RESPONSE | VIRTIO_MSG_TYPE_BUS)) !=
+	    (VIRTIO_MSG_TYPE_RESPONSE | VIRTIO_MSG_TYPE_BUS) ||
+	    response->msg_id != request->msg_id ||
+	    le16_to_cpu(response->msg_size) < sizeof(*response) + payload_size) {
+		dev_err(&vmfdev->ffa_dev->dev,
+			"Malformed bus response: type/id=%02x/%02x\n",
+			response->type, response->msg_id);
+		return -EIO;
+	}
+
+	return 0;
+}
+
+/*
+ * Negotiate the FF-A Bus Version and Transport Revision. We only support
+ * (1.0, 1), which completes the negotiation when echoed by the device.
+ *
+ * Returns -EAGAIN if the device answered (0, 0), i.e. it has negotiated a
+ * different pair already or a reset is in progress.
+ */
+static int vmsg_ffa_bus_version(struct virtio_msg_ffa_device *vmfdev)
+{
+	struct ffa_device *ffa_dev = vmfdev->ffa_dev;
+	u8 req_buf[VIRTIO_MSG_FFA_BUS_MSG_SIZE];
+	u8 res_buf[VIRTIO_MSG_FFA_BUS_MSG_SIZE];
+	struct virtio_msg *request = (struct virtio_msg *)&req_buf;
+	struct virtio_msg *response = (struct virtio_msg *)&res_buf;
+	struct bus_ffa_version *req_payload = virtio_msg_payload(request);
+	struct bus_ffa_version_resp *res_payload = virtio_msg_payload(response);
+	u32 bus_version, revision, peer;
+	int ret;
+
+	VMSG_FFA_ASSERT_PAYLOAD_SIZE(sizeof(*req_payload));
+	VMSG_FFA_ASSERT_PAYLOAD_SIZE(sizeof(*res_payload));
+
+	virtio_msg_prepare(request, VIRTIO_MSG_FFA_BUS_VERSION,
+			   TOKEN_FIXED, sizeof(*req_payload));
+	req_payload->bus_version = cpu_to_le32(VIRTIO_MSG_FFA_BUS_VERSION_1_0);
+	req_payload->transport_revision = cpu_to_le32(VIRTIO_MSG_REVISION_1);
+	req_payload->ffa_version =
+		cpu_to_le32(ffa_dev->ops->info_ops->api_version_get());
+
+	ret = vmsg_ffa_bus_xfer(vmfdev, request, response, sizeof(*res_payload));
+	if (ret)
+		return ret;
+
+	bus_version = le32_to_cpu(res_payload->bus_version);
+	revision = le32_to_cpu(res_payload->transport_revision);
+
+	if (!bus_version && !revision)
+		return -EAGAIN;
+
+	if (bus_version != VIRTIO_MSG_FFA_BUS_VERSION_1_0 ||
+	    revision != VIRTIO_MSG_REVISION_1) {
+		dev_err(&ffa_dev->dev, "Unsupported bus version %#x, revision %u\n",
+			bus_version, revision);
+		return -EOPNOTSUPP;
+	}
+
+	peer = le32_to_cpu(res_payload->ffa_version);
+	/* Bit 31 is reserved and must be zero */
+	if (peer & ~(FFA_MAJOR_VERSION_MASK | FFA_MINOR_VERSION_MASK) ||
+	    peer < VMSG_FFA_MIN_FFA_VERSION) {
+		dev_err(&ffa_dev->dev, "Unsupported peer FF-A version %#x\n", peer);
+		return -EOPNOTSUPP;
+	}
+
+	vmfdev->transport_features = le32_to_cpu(res_payload->transport_features);
+	vmfdev->features = le32_to_cpu(res_payload->bus_features);
+	vmfdev->max_areas = le16_to_cpu(res_payload->max_areas);
+
+	return 0;
+}
+
+/* Reset the bus, polling until the device reports completion */
+static int vmsg_ffa_bus_reset(struct virtio_msg_ffa_device *vmfdev)
+{
+	u8 req_buf[VIRTIO_MSG_FFA_BUS_MSG_SIZE];
+	u8 res_buf[VIRTIO_MSG_FFA_BUS_MSG_SIZE];
+	struct virtio_msg *request = (struct virtio_msg *)&req_buf;
+	struct virtio_msg *response = (struct virtio_msg *)&res_buf;
+	struct bus_reset_resp *res_payload = virtio_msg_payload(response);
+	int ret, i;
+
+	VMSG_FFA_ASSERT_PAYLOAD_SIZE(sizeof(*res_payload));
+
+	/* A reset disables events, until they are configured again */
+	WRITE_ONCE(vmfdev->events_enabled, false);
+
+	for (i = 0; i < VMSG_FFA_RETRIES; i++) {
+		virtio_msg_prepare(request, VIRTIO_MSG_FFA_BUS_RESET,
+				   TOKEN_FIXED, 0);
+
+		ret = vmsg_ffa_bus_xfer(vmfdev, request, response,
+					sizeof(*res_payload));
+		if (ret)
+			return ret;
+
+		switch (le16_to_cpu(res_payload->result)) {
+		case VIRTIO_MSG_FFA_RESULT_OK:
+			return 0;
+		case VIRTIO_MSG_FFA_RESULT_BUSY:
+			fsleep(VMSG_FFA_BUSY_DELAY_US);
+			break;
+		default:
+			return -EIO;
+		}
+	}
+
+	dev_err(&vmfdev->ffa_dev->dev, "Timed out waiting for bus reset\n");
+	return -ETIMEDOUT;
+}
+
+static int vmsg_ffa_negotiate(struct virtio_msg_ffa_device *vmfdev)
+{
+	int ret;
+
+	ret = vmsg_ffa_bus_version(vmfdev);
+	if (ret != -EAGAIN)
+		return ret;
+
+	/* Get back to a clean baseline and retry */
+	ret = vmsg_ffa_bus_reset(vmfdev);
+	if (ret)
+		return ret;
+
+	ret = vmsg_ffa_bus_version(vmfdev);
+	if (ret == -EAGAIN) {
+		dev_err(&vmfdev->ffa_dev->dev, "No compatible bus version\n");
+		ret = -EOPNOTSUPP;
+	}
+
+	return ret;
+}
+
+/*
+ * Enumerate the device numbers with BUS_MSG_GET_DEVICES, returns a bitmap of
+ * VMSG_FFA_DEV_NUMS bits to be freed with bitmap_free().
+ */
+static unsigned long *vmsg_ffa_bus_get_devices(struct virtio_msg_ffa_device *vmfdev)
+{
+	u8 req_buf[VIRTIO_MSG_FFA_BUS_MSG_SIZE];
+	u8 res_buf[VIRTIO_MSG_FFA_BUS_MSG_SIZE];
+	struct virtio_msg *request = (struct virtio_msg *)&req_buf;
+	struct virtio_msg *response = (struct virtio_msg *)&res_buf;
+	struct bus_get_devices *req_payload = virtio_msg_payload(request);
+	struct bus_get_devices_resp *res_payload = virtio_msg_payload(response);
+	u32 offset = 0, next, num, i;
+	unsigned long *map;
+	int ret;
+
+	VMSG_FFA_ASSERT_PAYLOAD_SIZE(sizeof(*req_payload));
+	VMSG_FFA_ASSERT_PAYLOAD_SIZE(sizeof(*res_payload) +
+				     VMSG_FFA_GET_DEVICES_WINDOW / BITS_PER_BYTE);
+
+	map = bitmap_zalloc(VMSG_FFA_DEV_NUMS, GFP_KERNEL);
+	if (!map)
+		return ERR_PTR(-ENOMEM);
+
+	/* Walk the windows of device numbers until next_offset is 0 */
+	while (true) {
+		virtio_msg_prepare(request, VIRTIO_MSG_BUS_GET_DEVICES,
+				   TOKEN_FIXED, sizeof(*req_payload));
+		req_payload->offset = cpu_to_le16(offset);
+		req_payload->count = cpu_to_le16(min_t(u32, VMSG_FFA_GET_DEVICES_WINDOW,
+						       VMSG_FFA_DEV_NUMS - offset));
+
+		ret = vmsg_ffa_bus_xfer(vmfdev, request, response,
+					sizeof(*res_payload));
+		if (ret)
+			goto err;
+
+		ret = -EINVAL;
+		if (res_payload->offset != req_payload->offset)
+			goto err;
+
+		/* The responder may return a smaller window than requested */
+		num = le16_to_cpu(res_payload->count);
+		if (num > le16_to_cpu(req_payload->count) ||
+		    le16_to_cpu(response->msg_size) <
+		    sizeof(*response) + sizeof(*res_payload) + DIV_ROUND_UP(num, 8))
+			goto err;
+
+		for (i = 0; i < num; i++) {
+			if (res_payload->bitmap[i / 8] & BIT(i % 8))
+				__set_bit(offset + i, map);
+		}
+
+		/* next_offset of 0 is terminal, it can only move forward */
+		next = le16_to_cpu(res_payload->next_offset);
+		if (!next)
+			break;
+
+		if (next <= offset)
+			goto err;
+
+		offset = next;
+	}
+
+	return map;
+
+err:
+	bitmap_free(map);
+	return ERR_PTR(ret);
+}
+
+/* The device can send us indirect messages, received with the notifier */
+static bool vmsg_ffa_indirect_tx(struct virtio_msg_ffa_device *vmfdev)
+{
+	return (vmfdev->features & VIRTIO_MSG_FFA_FEATURE_INDIRECT_MSG_TX_SUPP) &&
+	       vmfdev->fwk_notif &&
+	       ffa_partition_supports_indirect_msg(vmfdev->ffa_dev);
+}
+
+/* The device can receive indirect messages from us */
+static bool vmsg_ffa_indirect_rx(struct virtio_msg_ffa_device *vmfdev)
+{
+	return (vmfdev->features & VIRTIO_MSG_FFA_FEATURE_INDIRECT_MSG_RX_SUPP) &&
+	       ffa_partition_supports_indirect_msg(vmfdev->ffa_dev);
+}
+
+/*
+ * Select the transfer methods based on the FF-A Bus Features advertised by the
+ * device.
+ *
+ * Requests prefer indirect messaging over direct messaging. Driver-originated
+ * events (EVENT_AVAIL) can be sent from atomic context, where the FF-A
+ * indirect messaging path (which takes a mutex) can't be used, those prefer
+ * direct messaging (with a synthetic response) instead.
+ */
+static int vmsg_ffa_select_methods(struct virtio_msg_ffa_device *vmfdev)
+{
+	struct ffa_device *ffa_dev = vmfdev->ffa_dev;
+	bool direct, indirect_rx, indirect;
+	u32 f = vmfdev->features;
+
+	direct = (f & VIRTIO_MSG_FFA_FEATURE_DIRECT_MSG_RX_SUPP) &&
+		 ffa_partition_supports_direct_recv(ffa_dev);
+	indirect_rx = vmsg_ffa_indirect_rx(vmfdev);
+	indirect = indirect_rx && vmsg_ffa_indirect_tx(vmfdev);
+
+	if (indirect)
+		vmfdev->send = vmsg_ffa_send_indirect;
+	else if (direct)
+		vmfdev->send = vmsg_ffa_send_direct;
+	else
+		goto unsupported;
+
+	if (direct)
+		vmfdev->send_event = vmsg_ffa_send_direct;
+	else if (indirect_rx)
+		vmfdev->send_event = vmsg_ffa_send_indirect;
+	else
+		goto unsupported;
+
+	return 0;
+
+unsupported:
+	dev_err(&ffa_dev->dev, "No supported transfer method (features %#x)\n", f);
+	return -EOPNOTSUPP;
+}
+
+/*
+ * Configure the device-to-driver event delivery. Only indirect messages,
+ * received with the framework notifier (ID 0), are supported for now.
+ */
+static int vmsg_ffa_configure_events(struct virtio_msg_ffa_device *vmfdev)
+{
+	u8 req_buf[VIRTIO_MSG_FFA_BUS_MSG_SIZE];
+	u8 res_buf[VIRTIO_MSG_FFA_BUS_MSG_SIZE];
+	struct virtio_msg *request = (struct virtio_msg *)&req_buf;
+	struct virtio_msg *response = (struct virtio_msg *)&res_buf;
+	struct bus_event_configure *req_payload = virtio_msg_payload(request);
+	struct bus_event_configure_resp *res_payload = virtio_msg_payload(response);
+	struct device *dev = &vmfdev->ffa_dev->dev;
+	int ret;
+
+	VMSG_FFA_ASSERT_PAYLOAD_SIZE(sizeof(*req_payload));
+	VMSG_FFA_ASSERT_PAYLOAD_SIZE(sizeof(*res_payload));
+
+	if (!vmsg_ffa_indirect_tx(vmfdev)) {
+		dev_err(dev, "No supported event delivery method\n");
+		return -EOPNOTSUPP;
+	}
+
+	virtio_msg_prepare(request, VIRTIO_MSG_FFA_BUS_EVENT_CONFIGURE,
+			   TOKEN_FIXED, sizeof(*req_payload));
+	req_payload->type = VIRTIO_MSG_FFA_EVENT_DELIVERY_TYPE_INDIRECT;
+	req_payload->notify_id = cpu_to_le16(0);
+
+	/*
+	 * Events received before the configuration are discarded. Accept them
+	 * from now on, as the device may send events before its response to
+	 * the configuration is processed.
+	 */
+	WRITE_ONCE(vmfdev->events_enabled, true);
+
+	ret = vmsg_ffa_bus_xfer(vmfdev, request, response, sizeof(*res_payload));
+	if (!ret &&
+	    le16_to_cpu(res_payload->result) != VIRTIO_MSG_FFA_RESULT_OK)
+		ret = -EINVAL;
+
+	if (ret) {
+		WRITE_ONCE(vmfdev->events_enabled, false);
+		dev_err(dev, "Failed to configure event delivery: %d\n", ret);
+	}
+
+	return ret;
+}
+
+static int virtio_msg_ffa_transfer(struct virtio_msg_device *vmdev,
+				   struct virtio_msg *request,
+				   struct virtio_msg *response)
+{
+	struct virtio_msg_device_data *data = to_vmdevdata(vmdev);
+	struct virtio_msg_ffa_device *vmfdev = to_vmfdev(vmdev);
+
+	if (!response)
+		return vmfdev->send_event(vmfdev, request, NULL, NULL);
+
+	return vmfdev->send(vmfdev, request, response, &data->idata);
+}
+
+static const char *virtio_msg_ffa_bus_info(struct virtio_msg_device *vmdev,
+					   u16 *msg_size, u32 *rev, u32 *features)
+{
+	struct virtio_msg_ffa_device *vmfdev = to_vmfdev(vmdev);
+
+	*msg_size = vmfdev->msg_size;
+	*rev = VIRTIO_MSG_REVISION_1;
+	*features = vmfdev->transport_features;
+
+	return dev_name(&vmfdev->ffa_dev->dev);
+}
+
+/*
+ * Remove the device from vmdevs, so that the receive path no longer finds it.
+ * The lookups in progress finish before this returns, as they hold xfer_lock.
+ */
+static void unpublish_vmdev(struct virtio_msg_ffa_device *vmfdev,
+			    struct virtio_msg_device_data *data)
+{
+	unsigned long flags;
+
+	lockdep_assert_held(&vmfdev->devs_lock);
+
+	if (!data->published)
+		return;
+
+	spin_lock_irqsave(&vmfdev->xfer_lock, flags);
+	xa_erase(&vmfdev->vmdevs, data->vmdev.dev_num);
+	spin_unlock_irqrestore(&vmfdev->xfer_lock, flags);
+	data->published = false;
+}
+
+/*
+ * Called on a failed registration, where the device is still published, or on
+ * the last reference to the device. The last reference may go long after
+ * remove_vmdev() unpublished the device, when vmfdev may already be freed,
+ * so vmfdev is only touched while the device is published.
+ */
+static void virtio_msg_ffa_release(struct virtio_msg_device *vmdev)
+{
+	struct virtio_msg_device_data *data = to_vmdevdata(vmdev);
+
+	unpublish_vmdev(to_vmfdev(vmdev), data);
+	kfree(data);
+}
+
+static struct virtio_msg_ops vmf_ops = {
+	.transfer = virtio_msg_ffa_transfer,
+	.bus_info = virtio_msg_ffa_bus_info,
+	.release = virtio_msg_ffa_release,
+};
+
+static void add_vmdev(struct virtio_msg_ffa_device *vmfdev, u16 dev_num)
+{
+	struct device *dev = &vmfdev->ffa_dev->dev;
+	struct virtio_msg_device_data *data;
+	struct virtio_msg_device *vmdev;
+	int ret;
+
+	lockdep_assert_held(&vmfdev->devs_lock);
+
+	if (xa_load(&vmfdev->vmdevs, dev_num) || READ_ONCE(vmfdev->removing))
+		return;
+
+	data = kzalloc_obj(*data);
+	if (!data)
+		return;
+
+	init_completion(&data->idata.completion);
+	vmdev = &data->vmdev;
+	vmdev->dev_num = dev_num;
+	vmdev->ops = &vmf_ops;
+	vmdev->vdev.dev.parent = dev;
+	vmdev->bus_data = vmfdev;
+
+	ret = xa_insert(&vmfdev->vmdevs, dev_num, data, GFP_KERNEL);
+	if (ret) {
+		kfree(data);
+		return;
+	}
+	data->published = true;
+
+	ret = virtio_msg_register(vmdev);
+	if (ret)
+		dev_err(dev, "Failed to register virtio-msg device %u (%d)\n",
+			dev_num, ret);
+}
+
+/*
+ * Unregister the device and unpublish it. Called with devs_lock held.
+ *
+ * The device stays published while it is unregistered, as its driver needs the
+ * responses for the teardown. The reference keeps the device alive until it is
+ * unpublished, it is freed by its release once the last reference goes.
+ */
+static void remove_vmdev(struct virtio_msg_ffa_device *vmfdev,
+			 struct virtio_msg_device_data *data)
+{
+	struct device *dev = &data->vmdev.vdev.dev;
+
+	lockdep_assert_held(&vmfdev->devs_lock);
+
+	get_device(dev);
+	virtio_msg_unregister(&data->vmdev);
+	unpublish_vmdev(vmfdev, data);
+
+	put_device(dev);
+}
+
+static void remove_vmdevs(struct virtio_msg_ffa_device *vmfdev)
+{
+	struct virtio_msg_device_data *data;
+	unsigned long dev_num;
+
+	guard(mutex)(&vmfdev->devs_lock);
+
+	xa_for_each(&vmfdev->vmdevs, dev_num, data)
+		remove_vmdev(vmfdev, data);
+}
+
+static void vmsg_ffa_vmdev_gone(struct virtio_msg_ffa_device *vmfdev,
+				u16 dev_num)
+{
+	struct virtio_msg_device_data *data;
+
+	lockdep_assert_held(&vmfdev->devs_lock);
+
+	data = xa_load(&vmfdev->vmdevs, dev_num);
+	if (!data)
+		return;
+
+	virtio_msg_mark_removed(&data->vmdev);
+	remove_vmdev(vmfdev, data);
+}
+
+/* Reconcile the device list with BUS_MSG_GET_DEVICES */
+static void vmsg_ffa_rescan(struct virtio_msg_ffa_device *vmfdev)
+{
+	struct virtio_msg_device_data *data;
+	unsigned long *devices, dev_num;
+	int bit;
+
+	devices = vmsg_ffa_bus_get_devices(vmfdev);
+	if (IS_ERR(devices)) {
+		dev_err(&vmfdev->ffa_dev->dev, "Failed to re-enumerate devices\n");
+		return;
+	}
+
+	scoped_guard(mutex, &vmfdev->devs_lock) {
+		xa_for_each(&vmfdev->vmdevs, dev_num, data) {
+			if (!test_bit(dev_num, devices))
+				vmsg_ffa_vmdev_gone(vmfdev, dev_num);
+		}
+
+		for_each_set_bit(bit, devices, VMSG_FFA_DEV_NUMS)
+			add_vmdev(vmfdev, bit);
+	}
+
+	bitmap_free(devices);
+}
+
+static void vmsg_ffa_event_device(struct virtio_msg_ffa_device *vmfdev,
+				  struct virtio_msg *vmsg)
+{
+	struct bus_event_device *payload = virtio_msg_payload(vmsg);
+	u16 dev_num, state;
+
+	if (le16_to_cpu(vmsg->msg_size) < sizeof(*vmsg) + sizeof(*payload))
+		return;
+
+	dev_num = le16_to_cpu(payload->device_number);
+	state = le16_to_cpu(payload->device_bus_state);
+
+	switch (state) {
+	case VIRTIO_MSG_BUS_DEVICE_STATE_ADDED:
+		scoped_guard(mutex, &vmfdev->devs_lock)
+			add_vmdev(vmfdev, dev_num);
+		break;
+	case VIRTIO_MSG_BUS_DEVICE_STATE_REMOVED:
+		scoped_guard(mutex, &vmfdev->devs_lock)
+			vmsg_ffa_vmdev_gone(vmfdev, dev_num);
+		break;
+	case VIRTIO_MSG_BUS_DEVICE_STATE_NO_DATA:
+		vmsg_ffa_rescan(vmfdev);
+		break;
+	default:
+		dev_dbg(&vmfdev->ffa_dev->dev,
+			"Ignoring unknown device state %u for device %u\n",
+			state, dev_num);
+		break;
+	}
+}
+
+/* Respond to a BUS_MSG_PING from the device */
+static void vmsg_ffa_ping(struct virtio_msg_ffa_device *vmfdev,
+			  struct virtio_msg *vmsg)
+{
+	struct bus_ping *req_payload = virtio_msg_payload(vmsg);
+	u8 res_buf[VIRTIO_MSG_FFA_BUS_MSG_SIZE];
+	struct virtio_msg *response = (struct virtio_msg *)&res_buf;
+	struct bus_ping_resp *res_payload = virtio_msg_payload(response);
+
+	if (le16_to_cpu(vmsg->msg_size) < sizeof(*vmsg) + sizeof(*req_payload))
+		return;
+
+	/* The response can only be sent asynchronously */
+	if (!vmsg_ffa_indirect_rx(vmfdev))
+		return;
+
+	virtio_msg_prepare(response, VIRTIO_MSG_BUS_PING,
+			   le16_to_cpu(vmsg->token), sizeof(*res_payload));
+	response->type |= VIRTIO_MSG_TYPE_RESPONSE;
+	res_payload->data = req_payload->data;
+
+	vmsg_ffa_send_indirect(vmfdev, response, NULL, NULL);
+}
+
+static void vmsg_ffa_bus_work(struct work_struct *work)
+{
+	struct virtio_msg_ffa_device *vmfdev =
+		container_of(work, struct virtio_msg_ffa_device, bus_work);
+	struct vmsg_ffa_msg_buf buf;
+	struct virtio_msg *vmsg = (struct virtio_msg *)buf.data;
+
+	while (kfifo_out_spinlocked(&vmfdev->bus_events, &buf, 1,
+				    &vmfdev->bus_events_lock)) {
+		switch (vmsg->msg_id) {
+		case VIRTIO_MSG_BUS_EVENT_DEVICE:
+			if (!READ_ONCE(vmfdev->removing))
+				vmsg_ffa_event_device(vmfdev, vmsg);
+			break;
+		case VIRTIO_MSG_BUS_PING:
+			vmsg_ffa_ping(vmfdev, vmsg);
+			break;
+		default:
+			dev_dbg(&vmfdev->ffa_dev->dev,
+				"Unsupported bus event %02x\n", vmsg->msg_id);
+			break;
+		}
+	}
+}
+
+static int virtio_msg_ffa_rmem_init(struct virtio_msg_ffa_device *vmfdev)
+{
+	struct device *dev = &vmfdev->ffa_dev->dev;
+	struct device_node *np __free(device_node) =
+		of_find_compatible_node(NULL, NULL, "virtio,msg-ffa");
+
+	if (!np) {
+		dev_dbg(dev, "Continuing without reserved-memory block\n");
+		return 0;
+	}
+
+	vmfdev->rmem = of_reserved_mem_lookup(np);
+	if (!vmfdev->rmem)
+		return -ENODEV;
+
+	return reserved_mem_device_init(dev, vmfdev->rmem);
+}
+
+static void virtio_msg_ffa_rmem_release(struct virtio_msg_ffa_device *vmfdev)
+{
+	struct ffa_device *ffa_dev = vmfdev->ffa_dev;
+
+	if (IS_ERR(vmfdev->rmem))
+		return;
+
+	of_reserved_mem_device_release(&ffa_dev->dev);
+}
+
+static int virtio_msg_ffa_probe(struct ffa_device *ffa_dev)
+{
+	struct virtio_msg_ffa_device *vmfdev;
+	struct device *dev = &ffa_dev->dev;
+	unsigned long *devices;
+	int ret, bit;
+
+	vmfdev = devm_kzalloc(dev, sizeof(*vmfdev), GFP_KERNEL);
+	if (!vmfdev)
+		return -ENOMEM;
+
+	/* Initial method, used until the bus features are known */
+	if (ffa_partition_supports_direct_recv(ffa_dev)) {
+		vmfdev->send = vmsg_ffa_send_direct;
+	} else if (ffa_partition_supports_indirect_msg(ffa_dev)) {
+		vmfdev->send = vmsg_ffa_send_indirect;
+	} else {
+		dev_err(dev, "Direct or Indirect messages not supported\n");
+		return -EINVAL;
+	}
+	vmfdev->send_event = vmfdev->send;
+	vmfdev->ffa_dev = ffa_dev;
+	vmfdev->msg_size = VIRTIO_MSG_FFA_BUS_MSG_SIZE;
+	vmfdev->rmem = ERR_PTR(-ENOMEM);
+	ffa_dev_set_drvdata(ffa_dev, vmfdev);
+	init_completion(&vmfdev->idata.completion);
+	spin_lock_init(&vmfdev->xfer_lock);
+	xa_init(&vmfdev->vmdevs);
+	spin_lock_init(&vmfdev->bus_events_lock);
+	INIT_KFIFO(vmfdev->bus_events);
+	INIT_WORK(&vmfdev->bus_work, vmsg_ffa_bus_work);
+	mutex_init(&vmfdev->bus_lock);
+	mutex_init(&vmfdev->devs_lock);
+
+	ret = vmsg_ffa_notify_setup(vmfdev);
+	if (ret && ffa_partition_supports_indirect_msg(ffa_dev))
+		return ret;
+
+	ret = vmsg_ffa_negotiate(vmfdev);
+	if (ret)
+		goto notify_cleanup;
+
+	ret = vmsg_ffa_select_methods(vmfdev);
+	if (ret)
+		goto notify_cleanup;
+
+	devices = vmsg_ffa_bus_get_devices(vmfdev);
+	if (IS_ERR(devices)) {
+		ret = PTR_ERR(devices);
+		goto notify_cleanup;
+	}
+
+	ret = vmsg_ffa_configure_events(vmfdev);
+	if (ret)
+		goto free_devices;
+
+	ret = dma_coerce_mask_and_coherent(dev, DMA_BIT_MASK(64));
+	if (ret)
+		dev_warn(dev, "Failed to enable 64-bit or 32-bit DMA\n");
+
+	ret = virtio_msg_ffa_rmem_init(vmfdev);
+	if (ret)
+		goto bus_reset;
+
+	scoped_guard(mutex, &vmfdev->devs_lock) {
+		for_each_set_bit(bit, devices, VMSG_FFA_DEV_NUMS)
+			add_vmdev(vmfdev, bit);
+	}
+
+	bitmap_free(devices);
+	return 0;
+
+bus_reset:
+	vmsg_ffa_bus_reset(vmfdev);
+free_devices:
+	bitmap_free(devices);
+notify_cleanup:
+	vmsg_ffa_notify_cleanup(vmfdev);
+	cancel_work_sync(&vmfdev->bus_work);
+	/* Bus events may have added devices meanwhile */
+	remove_vmdevs(vmfdev);
+	return ret;
+}
+
+static void virtio_msg_ffa_remove(struct ffa_device *ffa_dev)
+{
+	struct virtio_msg_ffa_device *vmfdev = ffa_dev->dev.driver_data;
+
+	WRITE_ONCE(vmfdev->removing, true);
+	remove_vmdevs(vmfdev);
+
+	virtio_msg_ffa_rmem_release(vmfdev);
+
+	/* Clean shutdown of the device endpoint */
+	vmsg_ffa_bus_reset(vmfdev);
+
+	vmsg_ffa_notify_cleanup(vmfdev);
+	/* No new bus messages are received once the notifier is relinquished */
+	cancel_work_sync(&vmfdev->bus_work);
+	xa_destroy(&vmfdev->vmdevs);
+}
+
+static const struct ffa_device_id virtio_msg_ffa_device_ids[] = {
+	{ UUID_INIT(0xc66028b5, 0x2498, 0x4aa1,
+		    0x9d, 0xe7, 0x77, 0xda, 0x61, 0x22, 0xab, 0xf0) },
+	{}
+};
+
+#ifdef CONFIG_PM_SLEEP
+static int virtio_msg_ffa_suspend(struct device *dev)
+{
+	struct virtio_msg_ffa_device *vmfdev = dev_get_drvdata(dev);
+	struct virtio_msg_device_data *data;
+	unsigned long dev_num;
+	int ret;
+
+	guard(mutex)(&vmfdev->devs_lock);
+
+	xa_for_each(&vmfdev->vmdevs, dev_num, data) {
+		ret = virtio_device_freeze(&data->vmdev.vdev);
+		if (ret)
+			return ret;
+	}
+
+	return 0;
+}
+
+static int virtio_msg_ffa_resume(struct device *dev)
+{
+	struct virtio_msg_ffa_device *vmfdev = dev_get_drvdata(dev);
+	struct virtio_msg_device_data *data;
+	unsigned long dev_num;
+	int ret;
+
+	guard(mutex)(&vmfdev->devs_lock);
+
+	xa_for_each(&vmfdev->vmdevs, dev_num, data) {
+		ret = virtio_device_restore(&data->vmdev.vdev);
+		if (ret)
+			return ret;
+	}
+
+	return 0;
+}
+#endif
+
+static const struct dev_pm_ops virtio_msg_ffa_pm_ops = {
+	SET_SYSTEM_SLEEP_PM_OPS(virtio_msg_ffa_suspend, virtio_msg_ffa_resume)
+};
+
+static struct ffa_driver virtio_msg_ffa_driver = {
+	.name = "virtio-msg-ffa",
+	.probe = virtio_msg_ffa_probe,
+	.remove = virtio_msg_ffa_remove,
+	.id_table = virtio_msg_ffa_device_ids,
+	.driver = {
+		.pm = &virtio_msg_ffa_pm_ops,
+	},
+};
+
+static int virtio_msg_ffa_init(void)
+{
+	if (IS_REACHABLE(CONFIG_ARM_FFA_TRANSPORT))
+		return ffa_register(&virtio_msg_ffa_driver);
+	else
+		return -EOPNOTSUPP;
+}
+module_init(virtio_msg_ffa_init);
+
+static void virtio_msg_ffa_exit(void)
+{
+	if (IS_REACHABLE(CONFIG_ARM_FFA_TRANSPORT))
+		ffa_unregister(&virtio_msg_ffa_driver);
+}
+module_exit(virtio_msg_ffa_exit);
+
+MODULE_AUTHOR("Viresh Kumar <viresh.kumar@linaro.org>");
+MODULE_DESCRIPTION("Virtio message FF-A bus driver");
+MODULE_LICENSE("GPL");

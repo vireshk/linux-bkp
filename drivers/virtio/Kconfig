@@ -212,6 +212,19 @@ config VIRTIO_MSG_AMP_SAPPHIRE
 
 	 If unsure, say N.
 
+config VIRTIO_MSG_FFA
+	tristate "FF-A bus driver for virtio message transport"
+	depends on ARM_FFA_TRANSPORT
+	select VIRTIO_MSG
+	help
+	 This enables virtio-msg over the Arm Firmware Framework for A-profile
+	 (FF-A). Virtio messages are exchanged with an FF-A partition, such as a
+	 secure partition or another VM, using FF-A direct and indirect
+	 messages. Virtio devices offered by the partition are then probed as
+	 normal virtio devices.
+
+	 If unsure, say N.
+
 config VIRTIO_MSG_IO
 	tristate "Userspace message I/O interface for virtio message transport"
 	depends on VIRTIO_MSG

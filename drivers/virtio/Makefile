@@ -10,6 +10,7 @@ obj-$(CONFIG_VIRTIO_MSG) += virtio_msg_transport.o
 obj-$(CONFIG_VIRTIO_MSG_AMP) += virtio_msg_amp.o
 obj-$(CONFIG_VIRTIO_MSG_AMP_PCI) += virtio_msg_amp_pci.o
 obj-$(CONFIG_VIRTIO_MSG_AMP_SAPPHIRE) += virtio_msg_amp_sapphire.o
+obj-$(CONFIG_VIRTIO_MSG_FFA) += virtio_msg_ffa.o
 obj-$(CONFIG_VIRTIO_MSG_USERDEV) += virtio_msg_userdev.o
 obj-$(CONFIG_VIRTIO_PCI) += virtio_pci.o
 virtio_pci-y := virtio_pci_modern.o virtio_pci_common.o
