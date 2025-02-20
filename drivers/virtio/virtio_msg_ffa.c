@@ -19,6 +19,7 @@
 #include <linux/err.h>
 #include <linux/idr.h>
 #include <linux/kfifo.h>
+#include <linux/kthread.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of_reserved_mem.h>
@@ -29,6 +30,7 @@
 #include <linux/string.h>
 #include <linux/types.h>
 #include <linux/virtio.h>
+#include <linux/virtio_ring.h>
 #include <linux/workqueue.h>
 #include <linux/xarray.h>
 #include <uapi/linux/virtio_msg_ffa.h>
@@ -59,6 +61,12 @@
 /* Bounded wait for FFA_BUS_EVENT_AREA_RELEASE after a Busy unshare */
 #define VMSG_FFA_RELEASE_TIMEOUT	msecs_to_jiffies(5000)
 
+/* Events retrieved with EVENT_POLL in one go, the rest are retrieved later */
+#define VMSG_FFA_POLL_DRAIN_BATCH	256
+
+/* Interval between EVENT_POLL drains in polling mode */
+#define VMSG_FFA_EVENT_POLL_INTERVAL	msecs_to_jiffies(100)
+
 #define VMSG_FFA_AREA_ATTRS				\
 	(VIRTIO_MSG_FFA_AREA_ATTR_SHARE |		\
 	 VIRTIO_MSG_FFA_AREA_ATTR_WRITEABLE |		\
@@ -66,6 +74,16 @@
 	 VIRTIO_MSG_FFA_AREA_ATTR_WRITE_BACK |		\
 	 VIRTIO_MSG_FFA_AREA_ATTR_NORMAL_MEM |		\
 	 VIRTIO_MSG_FFA_AREA_ATTR_NON_SECURE)
+
+/* Interval for polling virtqueues in polling mode */
+static unsigned int poll_us = 1000;
+module_param(poll_us, uint, 0444);
+MODULE_PARM_DESC(poll_us, "Virtqueue polling interval in microseconds");
+
+/* Notification ID bound for notification-assisted event polling */
+static unsigned int event_notify_id;
+module_param(event_notify_id, uint, 0444);
+MODULE_PARM_DESC(event_notify_id, "FF-A notification ID for event signaling");
 
 /* Correlation state for a request expecting a response */
 struct virtio_msg_indirect_data {
@@ -136,8 +154,13 @@ struct virtio_msg_ffa_device {
 	u16 max_areas;
 	u16 msg_size;
 
+	u8 event_method;
 	bool fwk_notif;
+	bool event_notif;
+	bool event_poll;
 	bool events_enabled;
+	struct task_struct *poll_task;
+	struct work_struct event_work;
 
 	/* Bus events and requests received from the device */
 	spinlock_t bus_events_lock;
@@ -405,8 +428,9 @@ drop:
 }
 
 /*
- * Handle an indirect message received from the device: responses, events and
- * bus requests. This can be called from atomic context.
+ * Handle a message received from the device: responses, events and bus
+ * requests. Called for indirect messages and for events retrieved with
+ * EVENT_POLL. This can be called from atomic context.
  */
 static void vmsg_ffa_notifier_cb(int notify_id, void *cb_data, void *msg)
 {
@@ -772,11 +796,9 @@ unsupported:
 	return -EOPNOTSUPP;
 }
 
-/*
- * Configure the device-to-driver event delivery. Only indirect messages,
- * received with the framework notifier (ID 0), are supported for now.
- */
-static int vmsg_ffa_configure_events(struct virtio_msg_ffa_device *vmfdev)
+/* Configure the device-to-driver event delivery with EVENT_CONFIGURE */
+static int vmsg_ffa_bus_event_configure(struct virtio_msg_ffa_device *vmfdev,
+					u8 type, u16 notify_id)
 {
 	u8 req_buf[VIRTIO_MSG_FFA_BUS_MSG_SIZE];
 	u8 res_buf[VIRTIO_MSG_FFA_BUS_MSG_SIZE];
@@ -790,15 +812,10 @@ static int vmsg_ffa_configure_events(struct virtio_msg_ffa_device *vmfdev)
 	VMSG_FFA_ASSERT_PAYLOAD_SIZE(sizeof(*req_payload));
 	VMSG_FFA_ASSERT_PAYLOAD_SIZE(sizeof(*res_payload));
 
-	if (!vmsg_ffa_indirect_tx(vmfdev)) {
-		dev_err(dev, "No supported event delivery method\n");
-		return -EOPNOTSUPP;
-	}
-
 	virtio_msg_prepare(request, VIRTIO_MSG_FFA_BUS_EVENT_CONFIGURE,
 			   TOKEN_FIXED, sizeof(*req_payload));
-	req_payload->type = VIRTIO_MSG_FFA_EVENT_DELIVERY_TYPE_INDIRECT;
-	req_payload->notify_id = cpu_to_le16(0);
+	req_payload->type = type;
+	req_payload->notify_id = cpu_to_le16(notify_id);
 
 	/*
 	 * Events received before the configuration are discarded. Accept them
@@ -814,10 +831,210 @@ static int vmsg_ffa_configure_events(struct virtio_msg_ffa_device *vmfdev)
 
 	if (ret) {
 		WRITE_ONCE(vmfdev->events_enabled, false);
-		dev_err(dev, "Failed to configure event delivery: %d\n", ret);
+		dev_dbg(dev, "Failed to configure event delivery type %u: %d\n",
+			type, ret);
 	}
 
 	return ret;
+}
+
+/*
+ * Retrieve and dispatch pending events with EVENT_POLL, in batches. Returns
+ * true if events may remain, which must be retrieved without waiting for a
+ * new signal from the device.
+ */
+static bool vmsg_ffa_event_drain(struct virtio_msg_ffa_device *vmfdev)
+{
+	u8 req_buf[VIRTIO_MSG_FFA_BUS_MSG_SIZE];
+	u8 res_buf[VIRTIO_MSG_FFA_BUS_MSG_SIZE];
+	struct virtio_msg *request = (struct virtio_msg *)&req_buf;
+	struct virtio_msg *response = (struct virtio_msg *)&res_buf;
+	int ret, i;
+
+	for (i = 0; i < VMSG_FFA_POLL_DRAIN_BATCH; i++) {
+		virtio_msg_prepare(request, VIRTIO_MSG_FFA_BUS_EVENT_POLL,
+				   TOKEN_FIXED, 0);
+
+		scoped_guard(mutex, &vmfdev->bus_lock)
+			ret = vmfdev->send(vmfdev, request, response,
+					   &vmfdev->idata);
+		if (ret)
+			return false;
+
+		/* Empty EVENT_POLL response, no events remain */
+		if (response->type & VIRTIO_MSG_TYPE_RESPONSE) {
+			if (!(response->type & VIRTIO_MSG_TYPE_BUS) ||
+			    response->msg_id != VIRTIO_MSG_FFA_BUS_EVENT_POLL)
+				dev_dbg(&vmfdev->ffa_dev->dev,
+					"Unexpected EVENT_POLL response\n");
+			return false;
+		}
+
+		/* One queued event per poll */
+		if (!(response->msg_id & VIRTIO_MSG_ID_EVENT))
+			return false;
+
+		vmsg_ffa_notifier_cb(0, vmfdev, response);
+	}
+
+	return true;
+}
+
+/*
+ * Without interrupts from the device, check all virtqueues for used buffers.
+ * This is cheap compared to a round trip to the device with EVENT_POLL.
+ */
+static void vmsg_ffa_poll_vqs(struct virtio_msg_ffa_device *vmfdev)
+{
+	struct virtio_msg_device_data *data;
+	unsigned long flags, dev_num;
+	struct virtqueue *vq;
+
+	spin_lock_irqsave(&vmfdev->xfer_lock, flags);
+	xa_for_each(&vmfdev->vmdevs, dev_num, data) {
+		/* Removed devices have their virtqueues broken */
+		if (!device_is_registered(&data->vmdev.vdev.dev))
+			continue;
+
+		virtio_device_for_each_vq(&data->vmdev.vdev, vq)
+			vring_interrupt(0, vq);
+	}
+	spin_unlock_irqrestore(&vmfdev->xfer_lock, flags);
+}
+
+static int vmsg_ffa_poll_task(void *data)
+{
+	struct virtio_msg_ffa_device *vmfdev = data;
+	unsigned long next_drain = jiffies;
+
+	while (!kthread_should_stop()) {
+		vmsg_ffa_poll_vqs(vmfdev);
+
+		/* Config and bus events are less latency sensitive */
+		if (vmfdev->event_poll && time_after_eq(jiffies, next_drain) &&
+		    !vmsg_ffa_event_drain(vmfdev))
+			next_drain = jiffies + VMSG_FFA_EVENT_POLL_INTERVAL;
+
+		fsleep(poll_us);
+	}
+
+	return 0;
+}
+
+static void vmsg_ffa_event_work(struct work_struct *work)
+{
+	struct virtio_msg_ffa_device *vmfdev =
+		container_of(work, struct virtio_msg_ffa_device, event_work);
+
+	if (vmsg_ffa_event_drain(vmfdev))
+		schedule_work(&vmfdev->event_work);
+}
+
+/* Notification-assisted polling: the device has queued events */
+static void vmsg_ffa_event_notif_cb(int notify_id, void *cb_data)
+{
+	struct virtio_msg_ffa_device *vmfdev = cb_data;
+
+	schedule_work(&vmfdev->event_work);
+}
+
+/*
+ * Select the device-to-driver event delivery method, in the order mandated by
+ * the specification: FIFO (unsupported), indirect, notification-assisted
+ * polling and polling.
+ *
+ * Virtqueues are polled locally in polling mode, and also when the device
+ * supports none of the methods, so that the device still makes progress.
+ */
+static int vmsg_ffa_configure_events(struct virtio_msg_ffa_device *vmfdev)
+{
+	struct ffa_device *ffa_dev = vmfdev->ffa_dev;
+	u32 f = vmfdev->features;
+	int ret;
+
+	if (vmsg_ffa_indirect_tx(vmfdev) &&
+	    !vmsg_ffa_bus_event_configure(vmfdev,
+					  VIRTIO_MSG_FFA_EVENT_DELIVERY_TYPE_INDIRECT,
+					  0)) {
+		vmfdev->event_method = VIRTIO_MSG_FFA_EVENT_DELIVERY_TYPE_INDIRECT;
+		return 0;
+	}
+
+	/* EVENT_POLL is only valid over direct messaging */
+	if (vmfdev->send != vmsg_ffa_send_direct)
+		goto local_poll;
+
+	if (f & VIRTIO_MSG_FFA_FEATURE_NOTIFICATION_TX_SUPP) {
+		ret = ffa_dev->ops->notifier_ops->notify_request(ffa_dev, false,
+				vmsg_ffa_event_notif_cb, vmfdev, event_notify_id);
+		if (!ret) {
+			ret = vmsg_ffa_bus_event_configure(vmfdev,
+							   VIRTIO_MSG_FFA_EVENT_DELIVERY_TYPE_NOTIF,
+							   event_notify_id);
+			if (!ret) {
+				vmfdev->event_method = VIRTIO_MSG_FFA_EVENT_DELIVERY_TYPE_NOTIF;
+				vmfdev->event_notif = true;
+				return 0;
+			}
+
+			ffa_dev->ops->notifier_ops->notify_relinquish(ffa_dev,
+							event_notify_id);
+		}
+	}
+
+	if (!vmsg_ffa_bus_event_configure(vmfdev,
+					  VIRTIO_MSG_FFA_EVENT_DELIVERY_TYPE_POLL,
+					  0)) {
+		vmfdev->event_method = VIRTIO_MSG_FFA_EVENT_DELIVERY_TYPE_POLL;
+		vmfdev->event_poll = true;
+		return 0;
+	}
+
+local_poll:
+	vmfdev->event_method = VIRTIO_MSG_FFA_EVENT_DELIVERY_TYPE_POLL;
+	dev_warn(&ffa_dev->dev,
+		 "No event delivery method, polling virtqueues only\n");
+	return 0;
+}
+
+static int vmsg_ffa_start_events(struct virtio_msg_ffa_device *vmfdev)
+{
+	switch (vmfdev->event_method) {
+	case VIRTIO_MSG_FFA_EVENT_DELIVERY_TYPE_POLL:
+		vmfdev->poll_task = kthread_run(vmsg_ffa_poll_task, vmfdev,
+						"vmsg-ffa-poll");
+		if (IS_ERR(vmfdev->poll_task)) {
+			int ret = PTR_ERR(vmfdev->poll_task);
+
+			vmfdev->poll_task = NULL;
+			return ret;
+		}
+		break;
+	case VIRTIO_MSG_FFA_EVENT_DELIVERY_TYPE_NOTIF:
+		/* Drain events queued before the notification was bound */
+		schedule_work(&vmfdev->event_work);
+		break;
+	}
+
+	return 0;
+}
+
+static void vmsg_ffa_stop_events(struct virtio_msg_ffa_device *vmfdev)
+{
+	struct ffa_device *ffa_dev = vmfdev->ffa_dev;
+
+	if (vmfdev->poll_task) {
+		kthread_stop(vmfdev->poll_task);
+		vmfdev->poll_task = NULL;
+	}
+
+	if (vmfdev->event_notif) {
+		ffa_dev->ops->notifier_ops->notify_relinquish(ffa_dev,
+							      event_notify_id);
+		vmfdev->event_notif = false;
+	}
+
+	cancel_work_sync(&vmfdev->event_work);
 }
 
 #if IS_REACHABLE(CONFIG_VIRTIO_MSG_FFA_DMA_OPS)
@@ -1541,6 +1758,7 @@ static int virtio_msg_ffa_probe(struct ffa_device *ffa_dev)
 	spin_lock_init(&vmfdev->bus_events_lock);
 	INIT_KFIFO(vmfdev->bus_events);
 	INIT_WORK(&vmfdev->bus_work, vmsg_ffa_bus_work);
+	INIT_WORK(&vmfdev->event_work, vmsg_ffa_event_work);
 	ida_init(&vmfdev->area_id_map);
 	mutex_init(&vmfdev->lock);
 	mutex_init(&vmfdev->bus_lock);
@@ -1574,7 +1792,11 @@ static int virtio_msg_ffa_probe(struct ffa_device *ffa_dev)
 
 	ret = virtio_msg_ffa_rmem_init(vmfdev);
 	if (ret)
-		goto bus_reset;
+		goto stop_events;
+
+	ret = vmsg_ffa_start_events(vmfdev);
+	if (ret)
+		goto rmem_free;
 
 	scoped_guard(mutex, &vmfdev->devs_lock) {
 		for_each_set_bit(bit, devices, VMSG_FFA_DEV_NUMS)
@@ -1584,7 +1806,10 @@ static int virtio_msg_ffa_probe(struct ffa_device *ffa_dev)
 	bitmap_free(devices);
 	return 0;
 
-bus_reset:
+rmem_free:
+	virtio_msg_ffa_rmem_release(vmfdev);
+stop_events:
+	vmsg_ffa_stop_events(vmfdev);
 	vmsg_ffa_bus_reset(vmfdev);
 free_devices:
 	bitmap_free(devices);
@@ -1607,6 +1832,7 @@ static void virtio_msg_ffa_remove(struct ffa_device *ffa_dev)
 
 	/* Events are still needed for AREA_RELEASE while unsharing */
 	virtio_msg_ffa_rmem_release(vmfdev);
+	vmsg_ffa_stop_events(vmfdev);
 
 	/* Clean shutdown of the device endpoint */
 	vmsg_ffa_bus_reset(vmfdev);
