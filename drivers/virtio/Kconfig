@@ -186,6 +186,19 @@ config VIRTIO_MSG_AMP
 	  message bus and follows the AMP shared memory conventions. An example
 	  of such a driver is CONFIG_VIRTIO_MSG_AMP_PCI.
 
+config VIRTIO_MSG_AMP_PCI
+	tristate "Virtio-msg support for a generic AMP PCI device."
+	depends on PCI && PCI_MSI
+	select VIRTIO_MSG_AMP
+	help
+	 This enables virtio-msg over a generic AMP PCI device. The device
+	 exposes a shared-memory window holding the virtio-msg queues, a
+	 doorbell register to notify the peer and an MSI-X vector for
+	 notifications in the other direction. Virtio devices offered by the
+	 peer behind this PCI device are then probed as normal virtio devices.
+
+	 If unsure, say N.
+
 config VIRTIO_MSG_IO
 	tristate "Userspace message I/O interface for virtio message transport"
 	depends on VIRTIO_MSG
