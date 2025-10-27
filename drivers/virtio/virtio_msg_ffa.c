@@ -17,11 +17,13 @@
 #include <linux/completion.h>
 #include <linux/delay.h>
 #include <linux/err.h>
+#include <linux/idr.h>
 #include <linux/kfifo.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of_reserved_mem.h>
 #include <linux/pm.h>
+#include <linux/sizes.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
 #include <linux/string.h>
@@ -51,6 +53,20 @@
 #define VMSG_FFA_RETRIES		100
 #define VMSG_FFA_BUSY_DELAY_US		10
 
+/* Area sizes are in 4K pages, whatever the kernel page size */
+#define VMSG_FFA_PAGES_PER_PAGE		(PAGE_SIZE / SZ_4K)
+
+/* Bounded wait for FFA_BUS_EVENT_AREA_RELEASE after a Busy unshare */
+#define VMSG_FFA_RELEASE_TIMEOUT	msecs_to_jiffies(5000)
+
+#define VMSG_FFA_AREA_ATTRS				\
+	(VIRTIO_MSG_FFA_AREA_ATTR_SHARE |		\
+	 VIRTIO_MSG_FFA_AREA_ATTR_WRITEABLE |		\
+	 VIRTIO_MSG_FFA_AREA_ATTR_INNER_SHAREABLE |	\
+	 VIRTIO_MSG_FFA_AREA_ATTR_WRITE_BACK |		\
+	 VIRTIO_MSG_FFA_AREA_ATTR_NORMAL_MEM |		\
+	 VIRTIO_MSG_FFA_AREA_ATTR_NON_SECURE)
+
 /* Correlation state for a request expecting a response */
 struct virtio_msg_indirect_data {
 	struct completion completion;
@@ -63,6 +79,21 @@ struct virtio_msg_device_data {
 	struct virtio_msg_device vmdev;
 	struct virtio_msg_indirect_data idata;
 	bool published;
+};
+
+/* Represents area shared with a partition */
+struct shared_area {
+	u64 handle;
+	u32 id;
+	dma_addr_t dma_handle;
+	size_t n_pages;
+	u32 count;
+	bool released;	/* Released by the device with AREA_RELEASE */
+	bool reclaimed;	/* Reclaimed after a device-initiated release */
+	bool orphan;	/* Unused by the driver, free once reclaimed */
+	bool waiting;	/* Waiting for AREA_RELEASE after a Busy unshare */
+	struct completion release;
+	struct list_head list;
 };
 
 struct vmsg_ffa_msg_buf {
@@ -113,6 +144,14 @@ struct virtio_msg_ffa_device {
 	DECLARE_KFIFO(bus_events, struct vmsg_ffa_msg_buf, VMSG_FFA_BUS_EVENTS);
 	struct work_struct bus_work;
 	bool removing;
+
+	/* Shared memory areas */
+	dma_addr_t rmem_dma_handle;
+	struct ida area_id_map;
+	struct list_head area_list;
+	struct list_head pending_list;
+	spinlock_t area_lock; /* protects area_list and pending_list */
+	struct mutex lock; /* serializes area share and unshare */
 };
 
 #define to_vmdevdata(_vmdev) \
@@ -126,6 +165,19 @@ static_assert(VIRTIO_MSG_FFA_BUS_MSG_SIZE >= VIRTIO_MSG_MIN_MAX_SIZE);
 #define VMSG_FFA_ASSERT_PAYLOAD_SIZE(size)				\
 	static_assert(sizeof(struct virtio_msg) + (size) <=		\
 		      VIRTIO_MSG_FFA_BUS_MSG_SIZE)
+
+static inline dma_addr_t ffa_to_dma(u32 area_id, dma_addr_t offset)
+{
+	return ((u64)area_id << VIRTIO_MSG_FFA_AREA_ID_OFFSET) |
+		(offset & VIRTIO_MSG_FFA_OFFSET_MASK);
+}
+
+static inline u32 dma_to_ffa(dma_addr_t dma_handle, dma_addr_t *offset)
+{
+	*offset = dma_handle & VIRTIO_MSG_FFA_OFFSET_MASK;
+
+	return dma_handle >> VIRTIO_MSG_FFA_AREA_ID_OFFSET;
+}
 
 static bool vmsg_ffa_valid_size(struct virtio_msg *vmsg)
 {
@@ -768,6 +820,376 @@ static int vmsg_ffa_configure_events(struct virtio_msg_ffa_device *vmfdev)
 	return ret;
 }
 
+#if IS_REACHABLE(CONFIG_VIRTIO_MSG_FFA_DMA_OPS)
+static void vmsg_ffa_area_free(struct virtio_msg_ffa_device *vmfdev,
+			       struct shared_area *area)
+{
+	/* Area identifiers are only reused after the memory is reclaimed */
+	ida_free(&vmfdev->area_id_map, area->id);
+	kfree(area);
+}
+
+static int vmsg_ffa_area_reclaim(struct virtio_msg_ffa_device *vmfdev,
+				 struct shared_area *area)
+{
+	struct ffa_device *ffa_dev = vmfdev->ffa_dev;
+	int ret;
+
+	ret = ffa_dev->ops->mem_ops->memory_reclaim(area->handle, 0);
+	if (ret)
+		dev_err(&ffa_dev->dev, "Failed to reclaim area %u: %d\n",
+			area->id, ret);
+
+	return ret;
+}
+
+static int vmsg_ffa_bus_area_share_sgl_unlocked(struct ffa_device *ffa_dev,
+						struct scatterlist *sgl,
+						size_t n_pages,
+						dma_addr_t *dma_handle)
+{
+	struct virtio_msg_ffa_device *vmfdev = ffa_dev->dev.driver_data;
+	struct ffa_mem_region_attributes mem_attr = {
+		.receiver = ffa_dev->vm_id,
+		.attrs = FFA_MEM_RW,
+	};
+	struct ffa_mem_ops_args args = {
+		.use_txbuf = true,
+		.attrs = &mem_attr,
+		.nattrs = 1,
+		.sg = sgl,
+	};
+	u8 req_buf[VIRTIO_MSG_FFA_BUS_MSG_SIZE];
+	u8 res_buf[VIRTIO_MSG_FFA_BUS_MSG_SIZE];
+	struct virtio_msg *request = (struct virtio_msg *)&req_buf;
+	struct virtio_msg *response = (struct virtio_msg *)&res_buf;
+	struct bus_area_share *req_payload = virtio_msg_payload(request);
+	struct bus_area_share_resp *res_payload = virtio_msg_payload(response);
+	unsigned int max_id = min_t(unsigned int, vmfdev->max_areas,
+				    VIRTIO_MSG_FFA_AREA_ID_MAX);
+	struct shared_area *area;
+	int ret;
+
+	VMSG_FFA_ASSERT_PAYLOAD_SIZE(sizeof(*req_payload));
+	VMSG_FFA_ASSERT_PAYLOAD_SIZE(sizeof(*res_payload));
+
+	/* Limited by the maximum number of areas supported by the device */
+	if (!max_id)
+		return -ENOSPC;
+
+	area = kzalloc_obj(*area);
+	if (!area)
+		return -ENOMEM;
+
+	ret = ida_alloc_range(&vmfdev->area_id_map, 1, max_id, GFP_KERNEL);
+	if (ret < 0)
+		goto free_area;
+	area->id = ret;
+
+	ret = ffa_dev->ops->mem_ops->memory_share(&args);
+	if (ret)
+		goto free_ida;
+
+	area->handle = args.g_handle;
+	area->dma_handle = *dma_handle;
+	area->n_pages = n_pages;
+	area->count = 1;
+	init_completion(&area->release);
+
+	virtio_msg_prepare(request, VIRTIO_MSG_FFA_BUS_AREA_SHARE,
+			   TOKEN_FIXED, sizeof(*req_payload));
+	req_payload->area_id = cpu_to_le16(area->id);
+	req_payload->mem_handle = cpu_to_le64(area->handle);
+	req_payload->tag = cpu_to_le64(args.tag);
+	req_payload->count = cpu_to_le32(n_pages * VMSG_FFA_PAGES_PER_PAGE);
+	req_payload->attr = cpu_to_le32(VMSG_FFA_AREA_ATTRS);
+
+	ret = vmsg_ffa_bus_xfer(vmfdev, request, response, sizeof(*res_payload));
+	if (unlikely(ret))
+		goto mem_reclaim;
+
+	if (unlikely(res_payload->area_id != req_payload->area_id ||
+		     le16_to_cpu(res_payload->result) !=
+		     VIRTIO_MSG_FFA_RESULT_OK)) {
+		ret = -EIO;
+		goto mem_reclaim;
+	}
+
+	*dma_handle = ffa_to_dma(area->id, 0);
+
+	scoped_guard(spinlock, &vmfdev->area_lock)
+		list_add(&area->list, &vmfdev->area_list);
+
+	return 0;
+
+mem_reclaim:
+	if (vmsg_ffa_area_reclaim(vmfdev, area)) {
+		/* The area id can't be reused until reclaimed, leak it */
+		return ret;
+	}
+free_ida:
+	ida_free(&vmfdev->area_id_map, area->id);
+free_area:
+	kfree(area);
+
+	return ret;
+}
+
+static int vmsg_ffa_bus_area_share_single(struct ffa_device *ffa_dev,
+					  dma_addr_t *dma_handle,
+					  size_t n_pages)
+{
+	struct page *page = phys_to_page(*dma_handle);
+	struct sg_table sgt;
+	int ret, i;
+
+	struct page **pages __free(kfree) =
+		kmalloc(sizeof(*pages) * n_pages, GFP_KERNEL);
+	if (!pages)
+		return -ENOMEM;
+
+	for (i = 0; i < n_pages; i++)
+		pages[i] = page + i;
+
+	ret = sg_alloc_table_from_pages(&sgt, pages, n_pages, 0,
+					n_pages << PAGE_SHIFT, GFP_KERNEL);
+	if (ret)
+		return ret;
+
+	ret = vmsg_ffa_bus_area_share_sgl_unlocked(ffa_dev, sgt.sgl, n_pages, dma_handle);
+	sg_free_table(&sgt);
+	return ret;
+}
+
+int vmsg_ffa_bus_area_share(struct ffa_device *ffa_dev, dma_addr_t *dma_handle,
+			    size_t n_pages)
+{
+	struct virtio_msg_ffa_device *vmfdev = ffa_dev->dev.driver_data;
+	struct shared_area *area;
+
+	guard(mutex)(&vmfdev->lock);
+
+	/*
+	 * If "restricted-dma-pool" is supported, we should have already mapped
+	 * a big enough area at initialization time. Make sure that "dma_handle"
+	 * lies within that and update dma_handle properly.
+	 */
+	if (vmfdev->rmem_dma_handle) {
+		guard(spinlock)(&vmfdev->area_lock);
+
+		if (!list_empty(&vmfdev->area_list)) {
+			area = list_last_entry(&vmfdev->area_list,
+					       struct shared_area, list);
+
+			if (!area->released && (*dma_handle >= area->dma_handle) &&
+			    ((*dma_handle + n_pages * PAGE_SIZE) <=
+			     (area->dma_handle + area->n_pages * PAGE_SIZE))) {
+				*dma_handle = ffa_to_dma(area->id,
+							 *dma_handle - area->dma_handle);
+				area->count++;
+				return 0;
+			}
+		}
+	}
+
+	return vmsg_ffa_bus_area_share_single(ffa_dev, dma_handle, n_pages);
+}
+EXPORT_SYMBOL_GPL(vmsg_ffa_bus_area_share);
+
+/*
+ * Reclaim is only allowed after FFA_BUS_MSG_AREA_UNSHARE(Success) or
+ * FFA_BUS_EVENT_AREA_RELEASE. On failure, the device may still access the
+ * memory and it must not be reused.
+ */
+static int vmsg_ffa_bus_area_unshare_single(struct ffa_device *ffa_dev,
+					    struct shared_area *area)
+{
+	struct virtio_msg_ffa_device *vmfdev = ffa_dev->dev.driver_data;
+	u8 req_buf[VIRTIO_MSG_FFA_BUS_MSG_SIZE];
+	u8 res_buf[VIRTIO_MSG_FFA_BUS_MSG_SIZE];
+	struct virtio_msg *request = (struct virtio_msg *)&req_buf;
+	struct virtio_msg *response = (struct virtio_msg *)&res_buf;
+	struct bus_area_unshare *req_payload = virtio_msg_payload(request);
+	struct bus_area_unshare_resp *res_payload = virtio_msg_payload(response);
+	unsigned long left;
+	int ret;
+
+	VMSG_FFA_ASSERT_PAYLOAD_SIZE(sizeof(*req_payload));
+	VMSG_FFA_ASSERT_PAYLOAD_SIZE(sizeof(*res_payload));
+
+	virtio_msg_prepare(request, VIRTIO_MSG_FFA_BUS_AREA_UNSHARE,
+			   TOKEN_FIXED, sizeof(*req_payload));
+	req_payload->area_id = cpu_to_le16(area->id);
+
+	ret = vmsg_ffa_bus_xfer(vmfdev, request, response, sizeof(*res_payload));
+	if (!ret && res_payload->area_id != req_payload->area_id)
+		ret = -EIO;
+
+	if (!ret && le16_to_cpu(res_payload->result) == VIRTIO_MSG_FFA_RESULT_BUSY) {
+		/*
+		 * The device is still using the memory, reclaim it only after
+		 * the device releases it with FFA_BUS_EVENT_AREA_RELEASE.
+		 */
+		scoped_guard(spinlock, &vmfdev->area_lock) {
+			area->waiting = true;
+			list_add(&area->list, &vmfdev->pending_list);
+		}
+
+		left = wait_for_completion_timeout(&area->release,
+						   VMSG_FFA_RELEASE_TIMEOUT);
+
+		scoped_guard(spinlock, &vmfdev->area_lock) {
+			if (!left && area->waiting) {
+				/* Reclaimed when the release finally arrives */
+				area->waiting = false;
+				dev_err(&ffa_dev->dev,
+					"Timed out waiting for area %u release\n",
+					area->id);
+				return -ETIMEDOUT;
+			}
+		}
+	} else if (!ret &&
+		   le16_to_cpu(res_payload->result) != VIRTIO_MSG_FFA_RESULT_OK) {
+		ret = -EIO;
+	}
+
+	if (ret) {
+		/*
+		 * Reclaim is only allowed after a Success, or a later
+		 * FFA_BUS_EVENT_AREA_RELEASE, wait for the latter.
+		 */
+		scoped_guard(spinlock, &vmfdev->area_lock)
+			list_add(&area->list, &vmfdev->pending_list);
+
+		dev_err(&ffa_dev->dev, "Failed to unshare area %u: %d\n",
+			area->id, ret);
+		return ret;
+	}
+
+	if (vmsg_ffa_area_reclaim(vmfdev, area)) {
+		/* The area id can't be reused until reclaimed, leak it */
+		return -EIO;
+	}
+
+	vmsg_ffa_area_free(vmfdev, area);
+	return 0;
+}
+
+int vmsg_ffa_bus_area_unshare(struct ffa_device *ffa_dev,
+			      dma_addr_t *dma_handle)
+{
+	struct virtio_msg_ffa_device *vmfdev = ffa_dev->dev.driver_data;
+	struct shared_area *area, *found = NULL;
+	bool free = false, released;
+	dma_addr_t offset;
+	u32 area_id = dma_to_ffa(*dma_handle, &offset);
+
+	guard(mutex)(&vmfdev->lock);
+
+	scoped_guard(spinlock, &vmfdev->area_lock) {
+		list_for_each_entry(area, &vmfdev->area_list, list) {
+			if (area->id == area_id) {
+				found = area;
+				break;
+			}
+		}
+
+		if (unlikely(!found))
+			return -EINVAL;
+
+		*dma_handle = found->dma_handle + offset;
+
+		if (--found->count)
+			return 0;
+
+		list_del(&found->list);
+		released = found->released;
+
+		if (released) {
+			/* Already released by the device, no unshare needed */
+			if (found->reclaimed)
+				free = true;
+			else
+				found->orphan = true;
+		}
+	}
+
+	if (released) {
+		if (free)
+			vmsg_ffa_area_free(vmfdev, found);
+		return 0;
+	}
+
+	return vmsg_ffa_bus_area_unshare_single(ffa_dev, found);
+}
+EXPORT_SYMBOL_GPL(vmsg_ffa_bus_area_unshare);
+
+/* FFA_BUS_EVENT_AREA_RELEASE: the device has relinquished an area */
+static void vmsg_ffa_area_release(struct virtio_msg_ffa_device *vmfdev,
+				  u16 area_id)
+{
+	struct shared_area *area, *found = NULL;
+	bool pending = false, free;
+	int ret;
+
+	scoped_guard(spinlock, &vmfdev->area_lock) {
+		/* Release after a Busy unshare */
+		list_for_each_entry(area, &vmfdev->pending_list, list) {
+			if (area->id == area_id) {
+				list_del(&area->list);
+				found = area;
+				pending = true;
+
+				if (area->waiting) {
+					area->waiting = false;
+					complete(&area->release);
+					return;
+				}
+				break;
+			}
+		}
+
+		/* Device-initiated release of an area in use */
+		if (!found) {
+			list_for_each_entry(area, &vmfdev->area_list, list) {
+				if (area->id == area_id && !area->released) {
+					area->released = true;
+					found = area;
+					break;
+				}
+			}
+		}
+	}
+
+	if (!found) {
+		dev_dbg(&vmfdev->ffa_dev->dev, "Release of unknown area %u\n",
+			area_id);
+		return;
+	}
+
+	ret = vmsg_ffa_area_reclaim(vmfdev, found);
+
+	if (pending) {
+		if (!ret)
+			vmsg_ffa_area_free(vmfdev, found);
+		return;
+	}
+
+	scoped_guard(spinlock, &vmfdev->area_lock) {
+		found->reclaimed = !ret;
+		free = found->reclaimed && found->orphan;
+	}
+
+	if (free)
+		vmsg_ffa_area_free(vmfdev, found);
+}
+#else
+static void vmsg_ffa_area_release(struct virtio_msg_ffa_device *vmfdev,
+				  u16 area_id)
+{
+}
+#endif
+
 static int virtio_msg_ffa_transfer(struct virtio_msg_device *vmdev,
 				   struct virtio_msg *request,
 				   struct virtio_msg *response)
@@ -1004,6 +1426,7 @@ static void vmsg_ffa_bus_work(struct work_struct *work)
 		container_of(work, struct virtio_msg_ffa_device, bus_work);
 	struct vmsg_ffa_msg_buf buf;
 	struct virtio_msg *vmsg = (struct virtio_msg *)buf.data;
+	struct bus_area_release *release = virtio_msg_payload(vmsg);
 
 	while (kfifo_out_spinlocked(&vmfdev->bus_events, &buf, 1,
 				    &vmfdev->bus_events_lock)) {
@@ -1011,6 +1434,12 @@ static void vmsg_ffa_bus_work(struct work_struct *work)
 		case VIRTIO_MSG_BUS_EVENT_DEVICE:
 			if (!READ_ONCE(vmfdev->removing))
 				vmsg_ffa_event_device(vmfdev, vmsg);
+			break;
+		case VIRTIO_MSG_FFA_BUS_EVENT_AREA_RELEASE:
+			if (le16_to_cpu(vmsg->msg_size) >=
+			    sizeof(*vmsg) + sizeof(*release))
+				vmsg_ffa_area_release(vmfdev,
+						      le16_to_cpu(release->area_id));
 			break;
 		case VIRTIO_MSG_BUS_PING:
 			vmsg_ffa_ping(vmfdev, vmsg);
@@ -1025,7 +1454,13 @@ static void vmsg_ffa_bus_work(struct work_struct *work)
 
 static int virtio_msg_ffa_rmem_init(struct virtio_msg_ffa_device *vmfdev)
 {
-	struct device *dev = &vmfdev->ffa_dev->dev;
+	struct ffa_device *ffa_dev = vmfdev->ffa_dev;
+	struct device *dev = &ffa_dev->dev;
+#if IS_REACHABLE(CONFIG_VIRTIO_MSG_FFA_DMA_OPS)
+	dma_addr_t dma_handle;
+#endif
+	int ret;
+
 	struct device_node *np __free(device_node) =
 		of_find_compatible_node(NULL, NULL, "virtio,msg-ffa");
 
@@ -1038,7 +1473,24 @@ static int virtio_msg_ffa_rmem_init(struct virtio_msg_ffa_device *vmfdev)
 	if (!vmfdev->rmem)
 		return -ENODEV;
 
-	return reserved_mem_device_init(dev, vmfdev->rmem);
+	ret = reserved_mem_device_init(dev, vmfdev->rmem);
+	if (ret)
+		return ret;
+
+#if IS_REACHABLE(CONFIG_VIRTIO_MSG_FFA_DMA_OPS)
+	dma_handle = vmfdev->rmem->base;
+	ret = vmsg_ffa_bus_area_share(ffa_dev, &dma_handle,
+				      PFN_UP(vmfdev->rmem->size));
+	if (ret) {
+		of_reserved_mem_device_release(dev);
+		return ret;
+	}
+
+	vmfdev->rmem_dma_handle = dma_handle;
+	dev->dma_ops = &virtio_msg_ffa_rmem_dma_ops;
+#endif
+
+	return 0;
 }
 
 static void virtio_msg_ffa_rmem_release(struct virtio_msg_ffa_device *vmfdev)
@@ -1047,6 +1499,10 @@ static void virtio_msg_ffa_rmem_release(struct virtio_msg_ffa_device *vmfdev)
 
 	if (IS_ERR(vmfdev->rmem))
 		return;
+
+#if IS_REACHABLE(CONFIG_VIRTIO_MSG_FFA_DMA_OPS)
+	vmsg_ffa_bus_area_unshare(ffa_dev, &vmfdev->rmem_dma_handle);
+#endif
 
 	of_reserved_mem_device_release(&ffa_dev->dev);
 }
@@ -1077,17 +1533,22 @@ static int virtio_msg_ffa_probe(struct ffa_device *ffa_dev)
 	vmfdev->rmem = ERR_PTR(-ENOMEM);
 	ffa_dev_set_drvdata(ffa_dev, vmfdev);
 	init_completion(&vmfdev->idata.completion);
+	INIT_LIST_HEAD(&vmfdev->area_list);
+	INIT_LIST_HEAD(&vmfdev->pending_list);
+	spin_lock_init(&vmfdev->area_lock);
 	spin_lock_init(&vmfdev->xfer_lock);
 	xa_init(&vmfdev->vmdevs);
 	spin_lock_init(&vmfdev->bus_events_lock);
 	INIT_KFIFO(vmfdev->bus_events);
 	INIT_WORK(&vmfdev->bus_work, vmsg_ffa_bus_work);
+	ida_init(&vmfdev->area_id_map);
+	mutex_init(&vmfdev->lock);
 	mutex_init(&vmfdev->bus_lock);
 	mutex_init(&vmfdev->devs_lock);
 
 	ret = vmsg_ffa_notify_setup(vmfdev);
 	if (ret && ffa_partition_supports_indirect_msg(ffa_dev))
-		return ret;
+		goto ida_destroy;
 
 	ret = vmsg_ffa_negotiate(vmfdev);
 	if (ret)
@@ -1132,6 +1593,8 @@ notify_cleanup:
 	cancel_work_sync(&vmfdev->bus_work);
 	/* Bus events may have added devices meanwhile */
 	remove_vmdevs(vmfdev);
+ida_destroy:
+	ida_destroy(&vmfdev->area_id_map);
 	return ret;
 }
 
@@ -1142,6 +1605,7 @@ static void virtio_msg_ffa_remove(struct ffa_device *ffa_dev)
 	WRITE_ONCE(vmfdev->removing, true);
 	remove_vmdevs(vmfdev);
 
+	/* Events are still needed for AREA_RELEASE while unsharing */
 	virtio_msg_ffa_rmem_release(vmfdev);
 
 	/* Clean shutdown of the device endpoint */
@@ -1150,6 +1614,7 @@ static void virtio_msg_ffa_remove(struct ffa_device *ffa_dev)
 	vmsg_ffa_notify_cleanup(vmfdev);
 	/* No new bus messages are received once the notifier is relinquished */
 	cancel_work_sync(&vmfdev->bus_work);
+	ida_destroy(&vmfdev->area_id_map);
 	xa_destroy(&vmfdev->vmdevs);
 }
 
@@ -1213,6 +1678,8 @@ static struct ffa_driver virtio_msg_ffa_driver = {
 
 static int virtio_msg_ffa_init(void)
 {
+	virtio_msg_ffa_dma_init();
+
 	if (IS_REACHABLE(CONFIG_ARM_FFA_TRANSPORT))
 		return ffa_register(&virtio_msg_ffa_driver);
 	else

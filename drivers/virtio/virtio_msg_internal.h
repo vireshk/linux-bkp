@@ -9,6 +9,7 @@
 #ifndef _DRIVERS_VIRTIO_MSG_INTERNAL_H
 #define _DRIVERS_VIRTIO_MSG_INTERNAL_H
 
+#include <linux/device.h>
 #include <linux/jiffies.h>
 #include <linux/miscdevice.h>
 #include <linux/virtio.h>
@@ -100,5 +101,21 @@ static inline int virtio_msg_io_register(struct virtio_msg_io *vmio)
 
 static inline void virtio_msg_io_unregister(struct virtio_msg_io *vmio) {}
 #endif /* CONFIG_VIRTIO_MSG_IO */
+
+#if IS_REACHABLE(CONFIG_VIRTIO_MSG_FFA_DMA_OPS)
+struct ffa_device;
+extern const struct dma_map_ops virtio_msg_ffa_rmem_dma_ops;
+
+int vmsg_ffa_bus_area_share(struct ffa_device *ffa_dev, dma_addr_t *dma_handle,
+			    size_t n_pages);
+int vmsg_ffa_bus_area_unshare(struct ffa_device *ffa_dev, dma_addr_t *dma_handle);
+
+int virtio_msg_ffa_dma_init(void);
+#else
+static inline int virtio_msg_ffa_dma_init(void)
+{
+	return 0;
+}
+#endif
 
 #endif /* _DRIVERS_VIRTIO_MSG_INTERNAL_H */

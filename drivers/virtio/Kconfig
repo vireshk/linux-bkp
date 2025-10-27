@@ -233,6 +233,12 @@ config VIRTIO_MSG_FFA
 
 	 If unsure, say N.
 
+config VIRTIO_MSG_FFA_DMA_OPS
+	bool "virtio message FFA DMA OPS support"
+	depends on ARCH_HAS_DMA_OPS && VIRTIO_MSG_FFA
+	help
+	  Enables DMA FFA OPS support for Virtio message.
+
 config VIRTIO_MSG_IO
 	tristate "Userspace message I/O interface for virtio message transport"
 	depends on VIRTIO_MSG
