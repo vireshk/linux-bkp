@@ -29775,6 +29775,7 @@ VIRTIO MSG TRANSPORT
 M:	Viresh Kumar <viresh.kumar@linaro.org>
 L:	virtualization@lists.linux.dev
 S:	Maintained
+F:	Documentation/devicetree/bindings/reserved-memory/virtio,msg-ffa.yaml
 F:	drivers/virtio/virtio_msg*
 F:	include/uapi/linux/virtio_msg*
 

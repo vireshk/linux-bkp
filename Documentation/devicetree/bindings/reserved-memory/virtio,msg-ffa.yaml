@@ -1,0 +1,75 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/reserved-memory/virtio,msg-ffa.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Virtio message transport DMA pool
+
+maintainers:
+  - Viresh Kumar <viresh.kumar@linaro.org>
+
+description: |
+  A virtio-msg bus driver exchanges messages with a remote device, which
+  needs access to the virtqueues and buffers of its drivers. This
+  region restricts all DMA of the virtio devices on a virtio-msg bus to
+  it, so only this region needs to be shared with the remote side. The
+  remote side can map it once, rather than the driver sharing pages on
+  demand, and data on the same pages as a buffer is not exposed.
+
+  The specific compatible names the virtio-msg bus that uses the region.
+  The bus has to be known before any message is exchanged, as the memory
+  must be set up and shared first, so it can't be discovered through the
+  virtio-msg protocol. The buses aren't described in the device tree
+  otherwise. For example, FF-A partitions are discovered through FF-A.
+
+  The region is used as a restricted DMA pool. An operating system that
+  doesn't know the specific compatible reserves the memory and doesn't use
+  it, which is harmless.
+
+select:
+  properties:
+    compatible:
+      contains:
+        enum:
+          - virtio,msg-ffa
+          - virtio,msg-userdev
+  required:
+    - compatible
+
+allOf:
+  - $ref: reserved-memory.yaml
+
+properties:
+  compatible:
+    items:
+      - enum:
+          - virtio,msg-ffa      # Virtio message bus over Arm FF-A
+          - virtio,msg-userdev  # Virtio message userspace device bus, for testing
+      - const: restricted-dma-pool
+
+  reg:
+    maxItems: 1
+
+  no-map: false
+
+  reusable: false
+
+required:
+  - compatible
+  - reg
+
+unevaluatedProperties: false
+
+examples:
+  - |
+    reserved-memory {
+        #address-cells = <1>;
+        #size-cells = <1>;
+        ranges;
+
+        dma-pool@80000000 {
+            compatible = "virtio,msg-ffa", "restricted-dma-pool";
+            reg = <0x80000000 0x400000>;
+        };
+    };
