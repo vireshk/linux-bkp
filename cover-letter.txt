@@ -1,0 +1,90 @@
+virtio: Add support for virtio-msg transport
+
+Hello,
+
+This series adds support for a new virtio transport, virtio-msg, as
+defined by the "Virtio Over Messages" transport proposed for the virtio
+specification [1].
+
+virtio-mmio and virtio-pci access a device through registers. virtio-msg
+does each transport operation by exchanging a message with the device
+instead, for example to read the device features, access the config
+space or set up a virtqueue. How the messages travel is left to a
+separate bus driver. The same transport can then be used with any
+mechanism that can exchange messages: a firmware interface such as Arm
+FF-A, shared memory between the processors of an AMP system, a
+hypervisor channel, and so on.
+
+The series contains:
+
+ - The virtio-msg transport core. It implements the virtio config ops in
+   terms of messages. Bus drivers provide a transfer() callback and
+   register the devices they find.
+
+ - A userspace message I/O interface, which lets userspace implement the
+   device side of a bus, and a userspace device bus built on it.
+   Together they allow testing the transport without a remote peer or
+   hardware.
+
+ - An AMP bus. It carries messages over a shared memory region with a
+   self-describing layout and doorbell notifications.  There are two PCI
+   drivers for it: a generic device, also emulated by QEMU, and the AMD
+   Sapphire/VEK280 platform. The layout validation has unit tests.
+
+ - An FF-A bus. It talks to virtio devices implemented by another FF-A
+   partition, such as OP-TEE, a hypervisor or another VM.
+
+Reserved-memory regions are found by compatible, as documented in the
+new DT binding:
+
+  dma-pool@100000000 {
+    compatible = "virtio,msg-ffa", "restricted-dma-pool";
+    reg = <0x1 0x00000000 0x0 0x00400000>;
+  };
+
+The specific compatible names the bus that uses the region:
+"virtio,msg-ffa" or "virtio,msg-userdev". Unlike virtio-mmio, where the
+device type is discovered at runtime, the bus can't be discovered
+through the protocol. The memory has to be set up and shared before any
+message is exchanged, and the buses aren't otherwise in the device tree:
+FF-A partitions, for example, are discovered through FF-A.
+
+Testing:
+
+ - AMP: QEMU with the virtio-msg-amp-pci device [2].
+
+ - FF-A: OP-TEE as the device side, providing virtio-vsock [3].
+
+ - Userspace device bus with Xen [4].
+
+The code is available at [5]. It is based on v7.4-rc6.
+
+
+Changes since RFC v1 [6]:
+
+ - Updated to the latest version of the virtio-msg proposal. That brings
+   new message layouts, tokens, windowed GET_DEVICES, SET_VQUEUE flags,
+   128-bit features, notification data and configuration generation.
+
+ - The loopback bus is replaced by a generic userspace message I/O
+   interface and a userspace device bus built on it.
+
+ - New AMP bus over shared memory, with generic and Sapphire PCI drivers
+   and unit tests for the shared-memory layout.
+
+ - Alignment with the latest FF-A bus specification.
+
+ - The two reserved-memory patches are merged into one helper,
+   reserved_mem_device_init(). Regions are matched by compatible instead
+   of node name, using the "virtio" vendor prefix with the specific
+   compatible first, and are documented in a DT binding.
+
+--
+Viresh
+
+[1] https://lore.kernel.org/all/20260126163230.1122685-1-bill.mills@linaro.org/
+[2] https://github.com/vireshk/qemu/commits/virtio/msg-amp
+[3] https://linaro.atlassian.net/wiki/x/AQBYEgc
+[4] https://linaro.atlassian.net/wiki/x/AQBYAgc
+[5] git://git.kernel.org/pub/scm/linux/kernel/git/vireshk/linux.git virtio/msg
+[6] https://lore.kernel.org/all/cover.1753865268.git.viresh.kumar@linaro.org/
