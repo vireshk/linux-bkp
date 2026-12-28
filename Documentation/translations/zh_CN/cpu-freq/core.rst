@@ -19,7 +19,7 @@ CPUFreq核心和CPUFreq通知器的通用说明
 	- Dominik Brodowski  <linux@brodo.de>
 	- David Kimdon <dwhedon@debian.org>
 	- Rafael J. Wysocki <rafael.j.wysocki@intel.com>
-	- Viresh Kumar <viresh.kumar@linaro.org>
+	- Viresh Kumar <viresh.kumar@linaro.com>
 
 .. 目录:
 

@@ -21,7 +21,7 @@
 
 	- Dominik Brodowski  <linux@brodo.de>
 	- Rafael J. Wysocki <rafael.j.wysocki@intel.com>
-	- Viresh Kumar <viresh.kumar@linaro.org>
+	- Viresh Kumar <viresh.kumar@linaro.com>
 
 .. Contents
 

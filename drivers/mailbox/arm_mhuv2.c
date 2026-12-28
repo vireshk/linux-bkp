@@ -1133,5 +1133,5 @@ module_amba_driver(mhuv2_driver);
 
 MODULE_LICENSE("GPL v2");
 MODULE_DESCRIPTION("ARM MHUv2 Driver");
-MODULE_AUTHOR("Viresh Kumar <viresh.kumar@linaro.org>");
+MODULE_AUTHOR("Viresh Kumar <viresh.kumar@linaro.com>");
 MODULE_AUTHOR("Tushar Khandelwal <tushar.khandelwal@arm.com>");

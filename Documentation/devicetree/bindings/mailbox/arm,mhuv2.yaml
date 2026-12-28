@@ -8,7 +8,7 @@ title: ARM MHUv2 Mailbox Controller
 
 maintainers:
   - Tushar Khandelwal <tushar.khandelwal@arm.com>
-  - Viresh Kumar <viresh.kumar@linaro.org>
+  - Viresh Kumar <viresh.kumar@linaro.com>
 
 description: |
   The Arm Message Handling Unit (MHU) Version 2 is a mailbox controller that has

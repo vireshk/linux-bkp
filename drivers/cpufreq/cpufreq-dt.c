@@ -341,7 +341,7 @@ struct platform_device *cpufreq_dt_pdev_register(struct device *dev)
 EXPORT_SYMBOL_GPL(cpufreq_dt_pdev_register);
 
 MODULE_ALIAS("platform:cpufreq-dt");
-MODULE_AUTHOR("Viresh Kumar <viresh.kumar@linaro.org>");
+MODULE_AUTHOR("Viresh Kumar <viresh.kumar@linaro.com>");
 MODULE_AUTHOR("Shawn Guo <shawn.guo@linaro.org>");
 MODULE_DESCRIPTION("Generic cpufreq driver");
 MODULE_LICENSE("GPL");

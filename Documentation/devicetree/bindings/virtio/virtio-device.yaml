@@ -7,7 +7,7 @@ $schema: http://devicetree.org/meta-schemas/core.yaml#
 title: Virtio device
 
 maintainers:
-  - Viresh Kumar <viresh.kumar@linaro.org>
+  - Viresh Kumar <viresh.kumar@linaro.com>
 
 description:
   These bindings are applicable to virtio devices irrespective of the bus they

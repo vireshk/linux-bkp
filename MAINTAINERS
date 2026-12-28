@@ -7001,7 +7001,7 @@ F:	drivers/i2c/busses/i2c-cp2615.c
 
 CPU FREQUENCY DRIVERS - CPPC CPUFREQ
 M:	"Rafael J. Wysocki" <rafael@kernel.org>
-M:	Viresh Kumar <viresh.kumar@linaro.org>
+M:	Viresh Kumar <viresh.kumar@linaro.com>
 R:	Jie Zhan <zhanjie9@hisilicon.com>
 R:	Lifeng Zheng <zhenglifeng1@huawei.com>
 R:	Christian Loehle <christian.loehle@arm.com>
@@ -7011,7 +7011,7 @@ S:	Maintained
 F:	drivers/cpufreq/cppc_cpufreq.c
 
 CPU FREQUENCY DRIVERS - VEXPRESS SPC ARM BIG LITTLE
-M:	Viresh Kumar <viresh.kumar@linaro.org>
+M:	Viresh Kumar <viresh.kumar@linaro.com>
 M:	Sudeep Holla <sudeep.holla@kernel.org>
 L:	linux-pm@vger.kernel.org
 S:	Maintained
@@ -7026,7 +7026,7 @@ F:	drivers/cpufreq/virtual-cpufreq.c
 
 CPU FREQUENCY SCALING FRAMEWORK
 M:	"Rafael J. Wysocki" <rafael@kernel.org>
-M:	Viresh Kumar <viresh.kumar@linaro.org>
+M:	Viresh Kumar <viresh.kumar@linaro.com>
 R:	Zhongqiu Han <zhongqiu.han@oss.qualcomm.com>
 L:	linux-pm@vger.kernel.org
 S:	Maintained
@@ -7152,7 +7152,7 @@ S:	Maintained
 F:	drivers/cpuidle/cpuidle-s390.c
 
 CPUMASK API [RUST]
-M:	Viresh Kumar <viresh.kumar@linaro.org>
+M:	Viresh Kumar <viresh.kumar@linaro.com>
 R:	Yury Norov <yury.norov@gmail.com>
 S:	Maintained
 F:	rust/kernel/cpumask.rs
@@ -16231,7 +16231,7 @@ F:	include/linux/mailbox_client.h
 F:	include/linux/mailbox_controller.h
 
 MAILBOX ARM MHUv2
-M:	Viresh Kumar <viresh.kumar@linaro.org>
+M:	Viresh Kumar <viresh.kumar@linaro.com>
 M:	Tushar Khandelwal <Tushar.Khandelwal@arm.com>
 L:	linux-kernel@vger.kernel.org
 S:	Maintained
@@ -28301,7 +28301,7 @@ F:	drivers/thermal/amlogic_thermal.c
 THERMAL/CPU_COOLING
 M:	Amit Daniel Kachhap <amit.kachhap@gmail.com>
 M:	Daniel Lezcano <daniel.lezcano@kernel.org>
-M:	Viresh Kumar <viresh.kumar@linaro.org>
+M:	Viresh Kumar <viresh.kumar@linaro.com>
 R:	Lukasz Luba <lukasz.luba@arm.com>
 L:	linux-pm@vger.kernel.org
 S:	Supported
@@ -30256,7 +30256,7 @@ S:	Maintained
 F:	drivers/vhost/scsi.c
 
 VIRTIO I2C DRIVER
-M:	Viresh Kumar <viresh.kumar@linaro.org>
+M:	Viresh Kumar <viresh.kumar@linaro.com>
 R:	"Chen, Jian Jun" <jian.jun.chen@intel.com>
 L:	linux-i2c@vger.kernel.org
 L:	virtualization@lists.linux.dev

@@ -665,6 +665,6 @@ static struct virtio_driver virtio_gpio_driver = {
 module_virtio_driver(virtio_gpio_driver);
 
 MODULE_AUTHOR("Enrico Weigelt, metux IT consult <info@metux.net>");
-MODULE_AUTHOR("Viresh Kumar <viresh.kumar@linaro.org>");
+MODULE_AUTHOR("Viresh Kumar <viresh.kumar@linaro.com>");
 MODULE_DESCRIPTION("VirtIO GPIO driver");
 MODULE_LICENSE("GPL");

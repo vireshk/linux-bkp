@@ -299,6 +299,6 @@ static void __exit fw_core_exit(void)
 module_exit(fw_core_exit);
 
 MODULE_ALIAS("greybus:firmware");
-MODULE_AUTHOR("Viresh Kumar <viresh.kumar@linaro.org>");
+MODULE_AUTHOR("Viresh Kumar <viresh.kumar@linaro.com>");
 MODULE_DESCRIPTION("Greybus Firmware Bundle Driver");
 MODULE_LICENSE("GPL v2");
